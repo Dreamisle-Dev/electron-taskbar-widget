@@ -198,9 +198,19 @@ export function computeLegacyVerticalTaskbarLayout({
   };
 }
 
-function pickWidest(gaps, side, taskbarWidth) {
+function isGapOnSide(gap, side, taskbarWidth, minGapCss) {
   const half = taskbarWidth / 2;
-  const candidates = gaps.filter((gap) => (side === 'left' ? gap.left < half : gap.right > half));
+  const sideOverlap =
+    side === 'left'
+      ? Math.min(gap.right, half) - gap.left
+      : gap.right - Math.max(gap.left, half);
+  if (sideOverlap >= minGapCss) return true;
+  const center = (gap.left + gap.right) / 2;
+  return side === 'left' ? center <= half : center >= half;
+}
+
+function pickWidest(gaps, side, taskbarWidth, minGapCss) {
+  const candidates = gaps.filter((gap) => isGapOnSide(gap, side, taskbarWidth, minGapCss));
   if (candidates.length === 0) return null;
 
   let best = candidates[0];
@@ -215,8 +225,54 @@ function pickWidest(gaps, side, taskbarWidth) {
 }
 
 /**
+ * 判断缓存的 Windows 11 空档状态是否仍与当前任务栏几何兼容。
+ * 仅在 DPI、任务栏物理高度与物理宽度均未变化时可沿用上次空档，避免分辨率/换屏变化后沿用错位坐标。
+ */
+export function isGapCompatibleWithMetrics(gapState, metrics) {
+  if (!gapState || gapState.legacy || !metrics || metrics.vertical) return false;
+  const dpi = metrics.dpiScale || 1;
+  return (
+    gapState.dpi === dpi &&
+    gapState.height === metrics.clientHeight &&
+    gapState.taskbarWidthPx === metrics.clientWidth
+  );
+}
+
+/**
+ * 过滤掉纵向不与任务栏相交的离屏/浮层 UIA 按钮，并转换为任务栏相对 CSS 坐标。
+ * 避免全屏退出或切屏瞬间残留的离屏/弹窗按钮横向投影到任务栏上挤占左侧空档。
+ */
+export function filterButtonsInTaskbarBand(buttons, metrics) {
+  if (!Array.isArray(buttons) || !metrics) return [];
+  const dpi = metrics.dpiScale || 1;
+  const hasVerticalBounds =
+    Number.isFinite(metrics.screenTop) &&
+    Number.isFinite(metrics.clientHeight) &&
+    metrics.clientHeight > 0;
+  const bandTop = metrics.screenTop;
+  const bandBottom = metrics.screenTop + metrics.clientHeight;
+  const result = [];
+
+  for (const button of buttons) {
+    if (!button || typeof button !== 'object') continue;
+    if (hasVerticalBounds && Number.isFinite(button.y)) {
+      const top = button.y;
+      const bottom = button.y + button.h;
+      if (bottom <= bandTop || top >= bandBottom) continue;
+    }
+    result.push({
+      x: (button.x - metrics.screenLeft) / dpi,
+      w: button.w / dpi,
+      h: button.h / dpi,
+    });
+  }
+  return result;
+}
+
+/**
  * 从任务栏按钮矩形列表中计算水平方向的空闲区间，并选出优先半侧中最宽的可用空档。
- * 若首选半侧无满足 `minGapCss` 的空档，则自动降级尝试另一半侧。
+ * 当 `allowOppositeSide` 为 `true`（默认）且首选半侧无满足 `minGapCss` 的空档时，
+ * 自动降级尝试另一半侧；设为 `false` 时仅在首选半侧内查找，便于宿主感知跨侧切换并做防抖确认。
  * 所有几何参数须使用同一单位（调用方通常传入 CSS px）。
  *
  * @param {{
@@ -224,7 +280,8 @@ function pickWidest(gaps, side, taskbarWidth) {
  *   taskbarHeight: number,
  *   buttons: readonly { x: number, w: number, h: number }[],
  *   side: 'left' | 'right',
- *   minGapCss?: number
+ *   minGapCss?: number,
+ *   allowOppositeSide?: boolean
  * }} params
  * @returns {{ left: number, right: number } | null}
  */
@@ -234,6 +291,7 @@ export function selectGap({
   buttons,
   side,
   minGapCss = MIN_GAP_CSS,
+  allowOppositeSide = true,
 }) {
   const intervals = [];
   for (const button of buttons ?? []) {
@@ -267,8 +325,10 @@ export function selectGap({
 
   const usable = gaps.filter((gap) => gap.width >= minGapCss);
   const chosen =
-    pickWidest(usable, side, taskbarWidth) ??
-    pickWidest(usable, side === 'left' ? 'right' : 'left', taskbarWidth);
+    pickWidest(usable, side, taskbarWidth, minGapCss) ??
+    (allowOppositeSide
+      ? pickWidest(usable, side === 'left' ? 'right' : 'left', taskbarWidth, minGapCss)
+      : null);
 
   return chosen ? { left: chosen.left, right: chosen.right } : null;
 }

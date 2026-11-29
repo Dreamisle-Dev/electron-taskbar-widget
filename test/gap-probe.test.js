@@ -7,7 +7,10 @@ import {
 } from '../src/gap-probe.js';
 
 test('buildProbeScript only interpolates validated positive safe integers', () => {
-  assert.match(buildProbeScript(0), /\$hwndValue = 0\b/);
+  const script = buildProbeScript(0);
+  assert.match(script, /\$hwndValue = 0\b/);
+  assert.match(script, /IsInfinity/);
+  assert.match(script, /\$probeOk = \$false/);
   assert.match(buildProbeScript(123456n), /\$hwndValue = 123456\b/);
   assert.match(buildProbeScript(-10), /\$hwndValue = 0\b/);
   assert.match(buildProbeScript('123; Write-Host pwned'), /\$hwndValue = 0\b/);

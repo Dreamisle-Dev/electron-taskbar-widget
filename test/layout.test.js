@@ -6,7 +6,9 @@ import {
   computeLegacyVerticalTaskbarLayout,
   createLegacyLayoutController,
   DOCK_MARGIN_CSS,
+  filterButtonsInTaskbarBand,
   FIXED_STRIP_CSS,
+  isGapCompatibleWithMetrics,
   MIN_WINDOW_CSS,
   selectGap,
   shouldCoalesceProbe,
@@ -80,12 +82,88 @@ test('selectGap finds widest usable gap on preferred side and falls back to oppo
   });
   assert.deepEqual(fallbackRight, { left: 800, right: 1700 });
 
+  // When allowOppositeSide is false, crowdedLeft is recognized as right-only (not left)
+  assert.equal(
+    selectGap({
+      taskbarWidth: 1920,
+      taskbarHeight: 48,
+      buttons: crowdedLeft,
+      side: 'left',
+      allowOppositeSide: false,
+    }),
+    null
+  );
+  assert.deepEqual(
+    selectGap({
+      taskbarWidth: 1920,
+      taskbarHeight: 48,
+      buttons: crowdedLeft,
+      side: 'right',
+      allowOppositeSide: false,
+    }),
+    { left: 800, right: 1700 }
+  );
+
+  // Left-aligned 1280px taskbar with few icons: gap spans past center with >= MIN_GAP_CSS on right half
+  const sparseLeftAligned = [
+    { x: 0, w: 100, h: 48 },
+    { x: 1040, w: 240, h: 48 },
+  ];
+  assert.deepEqual(
+    selectGap({
+      taskbarWidth: 1280,
+      taskbarHeight: 48,
+      buttons: sparseLeftAligned,
+      side: 'right',
+      allowOppositeSide: false,
+    }),
+    { left: 100, right: 1040 }
+  );
+
   // No usable gap anywhere -> returns null
   const noRoom = [{ x: 0, w: 1800, h: 48 }];
   assert.equal(
     selectGap({ taskbarWidth: 1920, taskbarHeight: 48, buttons: noRoom, side: 'right' }),
     null
   );
+});
+
+test('isGapCompatibleWithMetrics and filterButtonsInTaskbarBand guard Win11 probe geometry', () => {
+  const metrics = {
+    screenLeft: 0,
+    screenTop: 1528,
+    clientWidth: 2560,
+    clientHeight: 72,
+    vertical: false,
+    dpiScale: 1.5,
+  };
+  const gapState = {
+    side: 'left',
+    gap: { left: 0, right: 620 },
+    dpi: 1.5,
+    height: 72,
+    taskbarWidthPx: 2560,
+  };
+
+  assert.equal(isGapCompatibleWithMetrics(gapState, metrics), true);
+  assert.equal(isGapCompatibleWithMetrics(gapState, { ...metrics, clientWidth: 1920 }), false);
+  assert.equal(isGapCompatibleWithMetrics(gapState, { ...metrics, dpiScale: 1 }), false);
+  assert.equal(isGapCompatibleWithMetrics(gapState, { ...metrics, vertical: true }), false);
+  assert.equal(isGapCompatibleWithMetrics({ ...gapState, legacy: true }, metrics), false);
+
+  const filtered = filterButtonsInTaskbarBand(
+    [
+      { x: 930, y: 1532, w: 60, h: 64 }, // normal visible taskbar button
+      { x: 0, y: -32000, w: 1500, h: 72 }, // offscreen element, must be ignored
+      { x: 0, y: 1200, w: 1500, h: 200 }, // flyout above taskbar, must be ignored
+      { x: 2212, y: 1532, w: 348, h: 64 }, // tray buttons
+    ],
+    metrics
+  );
+  assert.deepEqual(filtered, [
+    { x: 620, w: 40, h: 64 / 1.5 },
+    { x: 2212 / 1.5, w: 348 / 1.5, h: 64 / 1.5 },
+  ]);
 });
 
 test('clampWindowWidth respects min window width, padding, margins, and returns 0 when too narrow', () => {

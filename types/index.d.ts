@@ -84,6 +84,10 @@ export interface CreateTaskbarWidgetOptions {
   probeDebounceMs?: number;
   minProbeIntervalMs?: number;
   metricsRecreateDelayMs?: number;
+  fullscreenExitProbeDelayMs?: number;
+  displayMetricsProbeDelayMs?: number;
+  probeRetryDelaysMs?: readonly number[];
+  sideFlipConfirmDelayMs?: number;
   initialHasContent?: boolean;
   getOwnerWindow?: (() => unknown | null) | null;
   hardenWindow?: ((webContents: unknown, htmlPath: string | null) => void) | null;
@@ -189,12 +193,28 @@ export declare function computeLegacyVerticalTaskbarLayout(params: {
   bottomLimitPx?: number | null;
 }): LegacyLayoutResult | null;
 
+export declare function isGapCompatibleWithMetrics(
+  gapState: {
+    legacy?: boolean;
+    dpi?: number;
+    height?: number;
+    taskbarWidthPx?: number;
+  } | null,
+  metrics: TaskbarMetrics | null
+): boolean;
+
+export declare function filterButtonsInTaskbarBand(
+  buttons: readonly ProbeButton[],
+  metrics: TaskbarMetrics | null
+): Array<Pick<ProbeButton, 'x' | 'w' | 'h'>>;
+
 export declare function selectGap(params: {
   taskbarWidth: number;
   taskbarHeight: number;
   buttons: readonly Pick<ProbeButton, 'x' | 'w' | 'h'>[];
   side: 'left' | 'right';
   minGapCss?: number;
+  allowOppositeSide?: boolean;
 }): GapRange | null;
 
 export declare function clampWindowWidth(params: {

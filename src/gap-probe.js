@@ -32,19 +32,34 @@ if ($hwndValue -gt 0) {
 $taskbarFound = $null -ne $taskbar
 
 $buttons = @()
+$probeOk = $true
 if ($taskbarFound) {
-  $buttonCondition = New-Object -TypeName System.Windows.Automation.PropertyCondition -ArgumentList ([System.Windows.Automation.AutomationElement]::ControlTypeProperty), ([System.Windows.Automation.ControlType]::Button)
-  $found = $taskbar.FindAll([System.Windows.Automation.TreeScope]::Descendants, $buttonCondition)
-  foreach ($element in $found) {
-    $rect = $element.Current.BoundingRectangle
-    if ($rect.Width -gt 1) {
-      $buttons += @{
-        x = [int]$rect.X
-        y = [int]$rect.Y
-        w = [int]$rect.Width
-        h = [int]$rect.Height
+  try {
+    $buttonCondition = New-Object -TypeName System.Windows.Automation.PropertyCondition -ArgumentList ([System.Windows.Automation.AutomationElement]::ControlTypeProperty), ([System.Windows.Automation.ControlType]::Button)
+    $found = $taskbar.FindAll([System.Windows.Automation.TreeScope]::Descendants, $buttonCondition)
+    foreach ($element in $found) {
+      try {
+        $rect = $element.Current.BoundingRectangle
+        if ([double]::IsNaN($rect.X) -or [double]::IsInfinity($rect.X) -or
+            [double]::IsNaN($rect.Y) -or [double]::IsInfinity($rect.Y) -or
+            [double]::IsNaN($rect.Width) -or [double]::IsInfinity($rect.Width) -or
+            [double]::IsNaN($rect.Height) -or [double]::IsInfinity($rect.Height)) {
+          continue
+        }
+        if ($rect.Width -gt 1 -and $rect.Height -gt 1) {
+          $buttons += @{
+            x = [int]$rect.X
+            y = [int]$rect.Y
+            w = [int]$rect.Width
+            h = [int]$rect.Height
+          }
+        }
+      } catch {
+        continue
       }
     }
+  } catch {
+    $probeOk = $false
   }
 }
 
@@ -62,7 +77,7 @@ if ($null -ne $personalize -and $null -ne $personalize.SystemUsesLightTheme) {
 
 $build = [Environment]::OSVersion.Version.Build
 
-@{ buttons = @($buttons); taskbarFound = $taskbarFound; taskbarAl = $al; lightTaskbar = $light; osBuild = [int]$build } | ConvertTo-Json -Compress -Depth 4
+@{ buttons = @($buttons); taskbarFound = ($taskbarFound -and $probeOk); taskbarAl = $al; lightTaskbar = $light; osBuild = [int]$build } | ConvertTo-Json -Compress -Depth 4
 `;
 
 /**

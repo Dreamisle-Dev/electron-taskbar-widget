@@ -25,6 +25,8 @@ export {
   shouldCoalesceProbe,
   computeLegacyTaskbarLayout,
   computeLegacyVerticalTaskbarLayout,
+  isGapCompatibleWithMetrics,
+  filterButtonsInTaskbarBand,
   selectGap,
   clampWindowWidth,
 } from './layout.js';
