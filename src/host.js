@@ -308,6 +308,7 @@ export function createTaskbarWidget(options = {}) {
     const contentHeight = Math.max(1, Math.round(base.height / scale));
     const legacy = isLegacyWindows();
     const taskbarMetrics = legacy && trayHwnd ? getTaskbarMetrics(trayHwnd) : null;
+    if (legacy && !taskbarMetrics) return false;
     const x = base.x + (taskbarMetrics ? taskbarMetrics.screenLeft : 0);
     const y = base.y + (taskbarMetrics ? taskbarMetrics.screenTop : 0);
     const sizeKey = `${scale}:${contentWidth}x${contentHeight}`;
@@ -344,8 +345,11 @@ export function createTaskbarWidget(options = {}) {
 
   function metricsKey(metrics) {
     if (!metrics) return null;
-    // 仅追踪会影响视口与 DPI 的高度和缩放比；任务栏水平宽度变化只需重定位，无需重建窗口。
-    return `${metrics.clientHeight}@${metrics.dpiScale}`;
+    const vertical = metrics.vertical === true || metrics.clientHeight > metrics.clientWidth;
+    // 横排任务栏追踪高度与缩放比，竖排任务栏追踪宽度（厚度）与缩放比；方向切换时也需重建窗口。
+    return vertical
+      ? `v:${metrics.clientWidth}@${metrics.dpiScale}`
+      : `h:${metrics.clientHeight}@${metrics.dpiScale}`;
   }
 
   function scheduleMetricsRecreate() {
@@ -1282,6 +1286,31 @@ export function createTaskbarWidget(options = {}) {
       }
     });
 
+    next.webContents.on(
+      'did-fail-load',
+      (_event, errorCode, errorDescription, _validatedURL, isMainFrame) => {
+        if (win !== next) return;
+        if (isMainFrame === false) return;
+        // ERR_ABORTED (-3) 可在主动重载或销毁窗口时触发，避免误报失败
+        if (errorCode === -3) return;
+        const detail = errorDescription
+          ? errorCode !== undefined
+            ? `${errorDescription} (${errorCode})`
+            : String(errorDescription)
+          : errorCode !== undefined
+            ? `code ${errorCode}`
+            : 'unknown error';
+        const message = `taskbar widget failed to load: ${detail}`;
+        if (windowContext.pending) {
+          failEnablement(new Error(message), windowContext.notifyUser);
+          return;
+        }
+        log(`${message}; retrying`);
+        destroyWindow();
+        scheduleRecreate();
+      }
+    );
+
     next.webContents.on('render-process-gone', () => {
       if (win !== next) return;
       if (windowContext.pending) {
@@ -1379,8 +1408,15 @@ export function createTaskbarWidget(options = {}) {
     if (nextWidth === widthCss) return;
     widthCss = nextWidth;
     if (isLegacyWindows() && legacyLayout.isUsable()) {
-      // 固定宽度已生效时歌词换长短行不改变窗口宽度，跳过多余的 Win10 布局重算。
-      if (fixedStripCss > 0 && currentGap?.legacy) return;
+      // 固定宽度已生效时歌词换长短行不改变窗口宽度，跳过多余的 Win10 布局重算；
+      // 但在空间受限已退回 'content' 预留模式时仍需随内容宽度重算布局。
+      if (
+        fixedStripCss > 0 &&
+        currentGap?.legacy &&
+        legacyLayout.getReserveMode?.() !== 'content'
+      ) {
+        return;
+      }
       probeAndApply();
     } else {
       updateVisibility();

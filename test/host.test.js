@@ -525,3 +525,320 @@ test('offscreen and flyout buttons outside taskbar vertical band do not block le
     h.widget.dispose();
   }
 });
+
+test('did-fail-load during initial enable cleans up timers and calls onEnableFailed', async () => {
+  const failures = [];
+  const h = createWin11Harness({
+    probeHandler: () => ({ buttons: CENTERED_WIN11_BUTTONS, taskbarAl: 1, lightTaskbar: false, osBuild: 29708 }),
+    options: {
+      load: (win) => {
+        queueMicrotask(() => {
+          win.webContents.emit('did-fail-load', {}, -6, 'ERR_FILE_NOT_FOUND', 'file:///missing.html', true);
+        });
+      },
+      onEnableFailed: (error, ctx) => failures.push({ error, ctx }),
+    },
+  });
+
+  try {
+    assert.equal(h.widget.enable({ notifyUser: true }), true);
+    await waitFor(() => failures.length === 1);
+    assert.match(failures[0].error.message, /ERR_FILE_NOT_FOUND/);
+    assert.equal(failures[0].ctx.notifyUser, true);
+    assert.equal(h.widget.isEnabled(), false);
+    assert.equal(h.widget.isRunning(), false);
+    assert.equal(h.widget.getWindow(), null);
+  } finally {
+    h.widget.dispose();
+  }
+});
+
+test('legacy Win10 host aborts bounds update when taskbar metrics vanish and recalculates width in content reserve mode', async () => {
+  const screen = new EventEmitter();
+  screen.getPrimaryDisplay = () => ({
+    bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+    scaleFactor: 1,
+  });
+  screen.getDisplayMatching = () => screen.getPrimaryDisplay();
+
+  const TRAY = 80001n;
+  const REBAR = 80002n;
+  const TASKLIST = 80003n;
+  const NOTIFY = 80004n;
+  let nextHwnd = 81000n;
+  const created = [];
+  const boundsCalls = [];
+  let metricsAvailable = true;
+  let rebarWidth = 350; // Narrow ReBar: max stable reserve leaves 0px for task list -> forces 'content' reserve mode
+  let liveTaskListRect = { left: 200, top: 1040, right: 550, bottom: 1080 };
+
+  class FakeLegacyWindow extends EventEmitter {
+    constructor() {
+      super();
+      this._hwnd = nextHwnd++;
+      this._destroyed = false;
+      this._visible = false;
+      this.webContents = new EventEmitter();
+      this.webContents.isDestroyed = () => this._destroyed;
+      this.webContents.send = () => {};
+      created.push(this);
+    }
+    isDestroyed() { return this._destroyed; }
+    setIgnoreMouseEvents() {}
+    setAlwaysOnTop() {}
+    loadFile() {
+      queueMicrotask(() => {
+        if (!this._destroyed) this.webContents.emit('did-finish-load');
+      });
+    }
+    isVisible() { return this._visible; }
+    showInactive() { this._visible = true; }
+    hide() { this._visible = false; }
+    setContentSize() {}
+    destroy() {
+      if (this._destroyed) return;
+      this._destroyed = true;
+      this._visible = false;
+      this.emit('closed');
+    }
+  }
+
+  const native = {
+    getNativeHwnd: (w) => w._hwnd,
+    findTaskbar: () => TRAY,
+    listTaskbars: () => [TRAY],
+    findTrayNotify: () => NOTIFY,
+    findTaskbarContainer: () => REBAR,
+    findTaskList: () => TASKLIST,
+    getWindowMonitor: () => 1n,
+    getMonitorRect: () => ({ left: 0, top: 0, right: 1920, bottom: 1080 }),
+    getTaskbarMetrics: (hwnd) => {
+      if (!metricsAvailable) return null;
+      if (hwnd === TRAY) {
+        return {
+          screenLeft: 0,
+          screenTop: 1040,
+          clientWidth: 1920,
+          clientHeight: 40,
+          vertical: false,
+          dpiScale: 1,
+        };
+      }
+      if (hwnd === REBAR) {
+        return {
+          screenLeft: 200,
+          screenTop: 1040,
+          clientWidth: rebarWidth,
+          clientHeight: 40,
+          vertical: false,
+          dpiScale: 1,
+        };
+      }
+      return null;
+    },
+    getWindowRect: (hwnd) => {
+      if (hwnd === TASKLIST) return { ...liveTaskListRect };
+      if (hwnd === NOTIFY) return { left: 200 + rebarWidth, top: 1040, right: 1920, bottom: 1080 };
+      return null;
+    },
+    moveWindow: (hwnd, rect) => {
+      if (hwnd === TASKLIST) {
+        liveTaskListRect = {
+          left: 200 + rect.x,
+          top: 1040 + rect.y,
+          right: 200 + rect.x + rect.width,
+          bottom: 1040 + rect.y + rect.height,
+        };
+      }
+      return true;
+    },
+    getWindowParent: () => null,
+    getWindowAncestor: () => null,
+    getWindowStyleInfo: () => ({ child: false, popup: true, topmost: true }),
+    embedWindow: () => true,
+    setWindowBounds: (_hwnd, bounds) => {
+      boundsCalls.push({ ...bounds });
+      return true;
+    },
+    assertTopChild: () => true,
+    assertTopmost: () => true,
+    hideWindow: () => true,
+    isWindow: (hwnd) => {
+      if (hwnd === TRAY || hwnd === REBAR || hwnd === TASKLIST) return true;
+      return created.some((w) => w._hwnd === hwnd && !w._destroyed);
+    },
+    isWindowVisible: (hwnd) => created.some((w) => w._hwnd === hwnd && w._visible),
+    isWindowAbove: () => true,
+    isFullscreenForeground: () => false,
+    getTaskbarWindowsFingerprint: () => 'fp:1',
+    readSystemUsesLightTheme: () => false,
+    readTaskbarAlignment: () => 0,
+    getOsBuild: () => 19045,
+    getNativeInitError: () => null,
+  };
+
+  const widget = createTaskbarWidget({
+    htmlPath: 'taskbar-lyrics.html',
+    initialHasContent: true,
+    initialWidthCss: 180,
+    fixedLengthCss: 400,
+    pollIntervalMs: 5000,
+    fullscreenIntervalMs: 5000,
+    electron: { BrowserWindow: FakeLegacyWindow, screen },
+    native,
+    isLegacyWindows: () => true,
+    platform: 'win32',
+    probeTaskbar: async () => null,
+  });
+
+  try {
+    assert.equal(widget.enable(), true);
+    await waitFor(() => widget.isVisible());
+    const initialBounds = boundsCalls.at(-1);
+    // Content width 180 + 2*12 padding = 204px (content reserve mode because 400px stable reserve did not fit)
+    assert.equal(initialBounds.width, 204);
+    assert.equal(initialBounds.y, 1040);
+
+    // Changing content width in 'content' reserve mode must recalculate bounds instead of skipping
+    widget.setContentWidth(210);
+    await waitFor(() => boundsCalls.at(-1).width === 234);
+    assert.equal(boundsCalls.at(-1).y, 1040);
+
+    // When taskbar metrics temporarily vanish, applyWindowBounds must NOT teleport overlay to y=0
+    const countBeforeMissing = boundsCalls.length;
+    metricsAvailable = false;
+    widget.setHasContent(true);
+    await sleep(30);
+    assert.equal(boundsCalls.length, countBeforeMissing);
+    assert.ok(boundsCalls.every((b) => b.y === 1040));
+  } finally {
+    widget.dispose();
+  }
+});
+
+test('vertical taskbar width change triggers widget recreation via metricsKey', async () => {
+  const screen = new EventEmitter();
+  screen.getPrimaryDisplay = () => ({
+    bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+    scaleFactor: 1,
+  });
+  screen.getDisplayMatching = () => screen.getPrimaryDisplay();
+
+  const TRAY = 90001n;
+  const REBAR = 90002n;
+  const TASKLIST = 90003n;
+  let nextHwnd = 91000n;
+  let taskbarWidth = 62;
+  const created = [];
+
+  class FakeVerticalWindow extends EventEmitter {
+    constructor() {
+      super();
+      this._hwnd = nextHwnd++;
+      this._destroyed = false;
+      this._visible = false;
+      this.webContents = new EventEmitter();
+      this.webContents.isDestroyed = () => this._destroyed;
+      this.webContents.send = () => {};
+      created.push(this);
+    }
+    isDestroyed() { return this._destroyed; }
+    setIgnoreMouseEvents() {}
+    setAlwaysOnTop() {}
+    loadFile() {
+      queueMicrotask(() => {
+        if (!this._destroyed) this.webContents.emit('did-finish-load');
+      });
+    }
+    isVisible() { return this._visible; }
+    showInactive() { this._visible = true; }
+    hide() { this._visible = false; }
+    setContentSize() {}
+    destroy() {
+      if (this._destroyed) return;
+      this._destroyed = true;
+      this._visible = false;
+      this.emit('closed');
+    }
+  }
+
+  const native = {
+    getNativeHwnd: (w) => w._hwnd,
+    findTaskbar: () => TRAY,
+    listTaskbars: () => [TRAY],
+    findTrayNotify: () => null,
+    findTaskbarContainer: () => REBAR,
+    findTaskList: () => TASKLIST,
+    getWindowMonitor: () => 1n,
+    getMonitorRect: () => ({ left: 0, top: 0, right: 1920, bottom: 1080 }),
+    getTaskbarMetrics: (hwnd) => {
+      if (hwnd === TRAY) {
+        return {
+          screenLeft: 0,
+          screenTop: 0,
+          clientWidth: taskbarWidth,
+          clientHeight: 1080,
+          vertical: true,
+          dpiScale: 1,
+        };
+      }
+      if (hwnd === REBAR) {
+        return {
+          screenLeft: 0,
+          screenTop: 48,
+          clientWidth: taskbarWidth,
+          clientHeight: 900,
+          vertical: true,
+          dpiScale: 1,
+        };
+      }
+      return null;
+    },
+    getWindowRect: (hwnd) =>
+      hwnd === TASKLIST ? { left: 0, top: 48, right: taskbarWidth, bottom: 948 } : null,
+    moveWindow: () => true,
+    getWindowParent: () => null,
+    getWindowAncestor: () => null,
+    getWindowStyleInfo: () => ({ child: false, popup: true, topmost: true }),
+    embedWindow: () => true,
+    setWindowBounds: () => true,
+    assertTopChild: () => true,
+    assertTopmost: () => true,
+    hideWindow: () => true,
+    isWindow: (hwnd) =>
+      hwnd === TRAY || hwnd === REBAR || hwnd === TASKLIST || created.some((w) => w._hwnd === hwnd && !w._destroyed),
+    isWindowVisible: (hwnd) => created.some((w) => w._hwnd === hwnd && w._visible),
+    isWindowAbove: () => true,
+    isFullscreenForeground: () => false,
+    getTaskbarWindowsFingerprint: () => 'fp:1',
+    readSystemUsesLightTheme: () => false,
+    readTaskbarAlignment: () => 0,
+    getOsBuild: () => 19045,
+    getNativeInitError: () => null,
+  };
+
+  const widget = createTaskbarWidget({
+    htmlPath: 'taskbar-lyrics.html',
+    initialHasContent: true,
+    pollIntervalMs: 25,
+    fullscreenIntervalMs: 5000,
+    metricsRecreateDelayMs: 30,
+    electron: { BrowserWindow: FakeVerticalWindow, screen },
+    native,
+    isLegacyWindows: () => true,
+    platform: 'win32',
+    probeTaskbar: async () => null,
+  });
+
+  try {
+    assert.equal(widget.enable(), true);
+    await waitFor(() => widget.isVisible());
+    assert.equal(created.length, 1);
+
+    // Widen vertical taskbar from 62px to 100px while height (1080) and DPI (1) stay identical
+    taskbarWidth = 100;
+    await waitFor(() => created.length >= 2);
+  } finally {
+    widget.dispose();
+  }
+});

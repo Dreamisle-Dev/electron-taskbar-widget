@@ -29,6 +29,7 @@ import {
 } from './layout.js';
 
 let cachedLegacy = null;
+const MAX_MISSING_STRUCTURE_ATTEMPTS = 5;
 
 /** 当前系统是否为 Windows 10 及更早的经典任务栏构建（结果按进程缓存）。 */
 export function isLegacyWindows() {
@@ -93,6 +94,8 @@ export function createLegacyLayoutController({
   let usable = true;
   let state = freshState();
   let lastLogKey = '';
+  let missingStructureCount = 0;
+  let missingStructureTrayHwnd = null;
 
   const log = (message, details = null) => {
     if (typeof logger === 'function') logger(message, details);
@@ -157,6 +160,8 @@ export function createLegacyLayoutController({
     state = freshState();
     usable = true;
     lastLogKey = '';
+    missingStructureCount = 0;
+    missingStructureTrayHwnd = null;
   }
 
   /**
@@ -164,33 +169,53 @@ export function createLegacyLayoutController({
    *
    * 失败原因 `reason`：
    * - `unsupported`：缺少 `ReBarWindow32`/`MSTaskSwWClass` 或读不到 metrics（调用方可回退 UIA）；
-   * - `waiting`：内容宽度尚未就绪；
+   * - `waiting`：内容宽度尚未就绪，或 Explorer 重启后子容器尚未初始化完成；
    * - `retry`：Explorer 重排瞬间读到矛盾几何，保持上次布局等待下一轮重试；
    * - `no-space`：任务栏可用空间不足，应隐藏组件；
    * - `move-failed`：`MoveWindow` 调用失败（调用方可回退 UIA）。
    */
   function apply({ trayHwnd, widthCss }) {
-    if (!usable || !trayHwnd) return { ok: false, reason: 'unsupported' };
+    if (!trayHwnd) return { ok: false, reason: 'unsupported' };
+    // 任务栏句柄发生变化（例如 Explorer 重启后生成了新 Shell_TrayWnd）时清除旧的缺失计数与禁用标记。
+    if (missingStructureTrayHwnd !== null && missingStructureTrayHwnd !== trayHwnd) {
+      missingStructureCount = 0;
+      missingStructureTrayHwnd = trayHwnd;
+      usable = true;
+    }
+    if (!usable) return { ok: false, reason: 'unsupported' };
     if (!(Number(widthCss) > 0)) return { ok: false, reason: 'waiting' };
 
     const tray = trayHwnd;
+    const recordMissingStructure = (kind, details) => {
+      if (missingStructureTrayHwnd !== tray) {
+        missingStructureTrayHwnd = tray;
+        missingStructureCount = 0;
+      }
+      missingStructureCount += 1;
+      if (missingStructureCount < MAX_MISSING_STRUCTURE_ATTEMPTS) {
+        logOnce(`Win10 layout: ${kind} not ready yet; waiting`, {
+          ...details,
+          attempt: missingStructureCount,
+        });
+        return { ok: false, reason: 'waiting' };
+      }
+      usable = false;
+      logOnce(`Win10 layout unsupported: ${kind} not found`, details);
+      return { ok: false, reason: 'unsupported' };
+    };
+
     const rebarHwnd = win32.findTaskbarContainer(tray);
     if (!rebarHwnd) {
-      usable = false;
-      logOnce('Win10 layout unsupported: ReBarWindow32 not found', {
-        trayHwnd: String(tray),
-      });
-      return { ok: false, reason: 'unsupported' };
+      return recordMissingStructure('ReBarWindow32', { trayHwnd: String(tray) });
     }
 
     const taskListHwnd = win32.findTaskList(rebarHwnd);
     if (!taskListHwnd) {
-      usable = false;
-      logOnce('Win10 layout unsupported: task list not found', {
-        rebarHwnd: String(rebarHwnd),
-      });
-      return { ok: false, reason: 'unsupported' };
+      return recordMissingStructure('task list', { rebarHwnd: String(rebarHwnd) });
     }
+
+    missingStructureCount = 0;
+    missingStructureTrayHwnd = tray;
 
     // Explorer 重启或切换任务栏后旧句柄变化：先尝试恢复旧任务列表再重建状态。
     if (
@@ -212,8 +237,14 @@ export function createLegacyLayoutController({
       return { ok: false, reason: 'unsupported' };
     }
 
-    // 高度变化（DPI/小任务栏切换）时恢复基线并重算，避免多次压缩叠加漂移。
-    if (state.squeezed && state.baseline && rebarMetrics.clientHeight !== state.lastRebarHeight) {
+    // ReBar 尺寸变化（DPI、小任务栏切换、分辨率变化或竖排任务栏拖宽）时恢复基线并重算，
+    // 避免多次压缩叠加漂移，并重新尝试 'stable' 预留模式。
+    if (
+      state.squeezed &&
+      state.baseline &&
+      (rebarMetrics.clientHeight !== state.lastRebarHeight ||
+        rebarMetrics.clientWidth !== state.lastRebarWidth)
+    ) {
       restore();
       rebarMetrics = win32.getTaskbarMetrics(rebarHwnd);
       if (!rebarMetrics) return { ok: false, reason: 'unsupported' };
@@ -313,6 +344,7 @@ export function createLegacyLayoutController({
       : effectiveStripCss;
     const stableReservePx = Math.max(stripLengthPx, Math.round(stableReserveCss * dpi));
 
+    const dockMarginPx = Math.max(0, Math.round(dockMarginCss * dpi));
     const baseLayoutInput = {
       rebarClientOrigin: {
         x: rebarMetrics.screenLeft,
@@ -327,8 +359,8 @@ export function createLegacyLayoutController({
         y: taskbarMetrics.screenTop,
       },
       taskListRect,
-      gapPx: dockMarginCss,
-      marginPx: dockMarginCss,
+      gapPx: dockMarginPx,
+      marginPx: dockMarginPx,
     };
 
     const makeLayout = (reservePx) =>
@@ -470,6 +502,7 @@ export function createLegacyLayoutController({
 
   return {
     isUsable: () => usable,
+    getReserveMode: () => state.reserveMode,
     apply,
     restore,
     reset,

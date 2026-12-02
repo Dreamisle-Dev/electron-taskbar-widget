@@ -80,17 +80,28 @@ $build = [Environment]::OSVersion.Version.Build
 @{ buttons = @($buttons); taskbarFound = ($taskbarFound -and $probeOk); taskbarAl = $al; lightTaskbar = $light; osBuild = [int]$build } | ConvertTo-Json -Compress -Depth 4
 `;
 
+const MAX_INT64_HWND = 0x7fffffffffffffffn;
+
+function formatSafeHwnd(taskbarHwnd) {
+  if (typeof taskbarHwnd === 'bigint') {
+    return taskbarHwnd > 0n && taskbarHwnd <= MAX_INT64_HWND ? taskbarHwnd.toString(10) : '0';
+  }
+  if (typeof taskbarHwnd === 'number') {
+    return Number.isSafeInteger(taskbarHwnd) && taskbarHwnd > 0 ? String(taskbarHwnd) : '0';
+  }
+  return '0';
+}
+
 /**
  * 生成 PowerShell 探测脚本。唯一插值参数为校验过的安全正整数十进制 HWND（`0` 表示查找主任务栏），
- * 杜绝脚本注入风险。
+ * 支持超过 `Number.MAX_SAFE_INTEGER` 的 64 位 `BigInt` 句柄并杜绝脚本注入风险。
  *
  * @param {number | bigint} [taskbarHwnd=0]
  * @returns {string}
  */
 export function buildProbeScript(taskbarHwnd = 0) {
-  const numeric = Number(taskbarHwnd);
-  const safeHwnd = Number.isSafeInteger(numeric) && numeric > 0 ? numeric : 0;
-  return PROBE_SCRIPT.replaceAll('__TASKBAR_HWND__', String(safeHwnd));
+  const safeHwnd = formatSafeHwnd(taskbarHwnd);
+  return PROBE_SCRIPT.replaceAll('__TASKBAR_HWND__', safeHwnd);
 }
 
 /** 将脚本文本编码为 `powershell.exe -EncodedCommand` 所需的 UTF-16LE Base64 字符串。 */

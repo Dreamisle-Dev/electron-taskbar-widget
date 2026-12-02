@@ -12,6 +12,10 @@ test('buildProbeScript only interpolates validated positive safe integers', () =
   assert.match(script, /IsInfinity/);
   assert.match(script, /\$probeOk = \$false/);
   assert.match(buildProbeScript(123456n), /\$hwndValue = 123456\b/);
+  assert.match(buildProbeScript(9007199254741000n), /\$hwndValue = 9007199254741000\b/);
+  assert.match(buildProbeScript(0x7fffffffffffffffn), /\$hwndValue = 9223372036854775807\b/);
+  assert.match(buildProbeScript(-10n), /\$hwndValue = 0\b/);
+  assert.match(buildProbeScript(0x8000000000000000n), /\$hwndValue = 0\b/);
   assert.match(buildProbeScript(-10), /\$hwndValue = 0\b/);
   assert.match(buildProbeScript('123; Write-Host pwned'), /\$hwndValue = 0\b/);
   assert.match(buildProbeScript(Number.MAX_SAFE_INTEGER + 10), /\$hwndValue = 0\b/);

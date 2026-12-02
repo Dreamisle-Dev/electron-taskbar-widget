@@ -91,18 +91,18 @@ function ensureNative() {
     koffi = require('koffi');
     const user32Lib = koffi.load('user32.dll');
 
-    koffi.struct('RECT', {
+    koffi.struct('ETW_RECT', {
       left: 'long',
       top: 'long',
       right: 'long',
       bottom: 'long',
     });
-    koffi.struct('POINT', {
+    koffi.struct('ETW_POINT', {
       x: 'long',
       y: 'long',
     });
 
-    koffi.proto('bool __stdcall EnumWindowsProc(void *hwnd, intptr_t lParam)');
+    koffi.proto('bool __stdcall ETW_EnumWindowsProc(void *hwnd, intptr_t lParam)');
 
     user32 = {
       FindWindowW: user32Lib.func(
@@ -111,10 +111,14 @@ function ensureNative() {
       FindWindowExW: user32Lib.func(
         'void * __stdcall FindWindowExW(void *hWndParent, void *hWndChildAfter, const char16_t *lpszClass, const char16_t *lpszWindow)'
       ),
-      GetWindowRect: user32Lib.func('bool __stdcall GetWindowRect(void *hWnd, _Out_ RECT *lpRect)'),
-      GetClientRect: user32Lib.func('bool __stdcall GetClientRect(void *hWnd, _Out_ RECT *lpRect)'),
+      GetWindowRect: user32Lib.func(
+        'bool __stdcall GetWindowRect(void *hWnd, _Out_ ETW_RECT *lpRect)'
+      ),
+      GetClientRect: user32Lib.func(
+        'bool __stdcall GetClientRect(void *hWnd, _Out_ ETW_RECT *lpRect)'
+      ),
       ClientToScreen: user32Lib.func(
-        'bool __stdcall ClientToScreen(void *hWnd, _Inout_ POINT *lpPoint)'
+        'bool __stdcall ClientToScreen(void *hWnd, _Inout_ ETW_POINT *lpPoint)'
       ),
       GetDpiForWindow: bindOptional(user32Lib, 'uint __stdcall GetDpiForWindow(void *hWnd)'),
       SetParent: user32Lib.func('void * __stdcall SetParent(void *hWndChild, void *hWndNewParent)'),
@@ -148,7 +152,7 @@ function ensureNative() {
       GetWindow: user32Lib.func('void * __stdcall GetWindow(void *hWnd, uint uCmd)'),
       EnumWindows: bindOptional(
         user32Lib,
-        'bool __stdcall EnumWindows(EnumWindowsProc *lpEnumFunc, intptr_t lParam)'
+        'bool __stdcall EnumWindows(ETW_EnumWindowsProc *lpEnumFunc, intptr_t lParam)'
       ),
       MoveWindow: bindOptional(
         user32Lib,
@@ -165,7 +169,7 @@ function ensureNative() {
       advapi32 = {
         RegGetValueW: bindOptional(
           advapi32Lib,
-          'int __stdcall RegGetValueW(intptr_t hkey, const char16_t *lpSubKey, const char16_t *lpValue, uint dwFlags, uint *pdwType, _Out_ uint8_t *pvData, _Inout_ uint8_t *pcbData)'
+          'int __stdcall RegGetValueW(uintptr_t hkey, const char16_t *lpSubKey, const char16_t *lpValue, uint dwFlags, uint *pdwType, _Out_ uint8_t *pvData, _Inout_ uint8_t *pcbData)'
         ),
       };
     } catch {
@@ -494,12 +498,11 @@ export function embedWindow(hwnd, trayHwnd) {
 
   try {
     if (isLegacyBuild()) {
-      const owner = Number(tray);
       try {
         if (user32.SetWindowLongPtrW) {
-          user32.SetWindowLongPtrW(h, GWLP_HWNDPARENT, owner);
+          user32.SetWindowLongPtrW(h, GWLP_HWNDPARENT, BigInt.asIntN(64, tray));
         } else if (user32.SetWindowLongW) {
-          user32.SetWindowLongW(h, GWLP_HWNDPARENT, owner);
+          user32.SetWindowLongW(h, GWLP_HWNDPARENT, Number(BigInt.asIntN(32, tray)));
         }
       } catch {
         // owner 设置失败不影响顶层 overlay 定位显示

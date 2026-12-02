@@ -319,3 +319,116 @@ test('createLegacyLayoutController keeps fixed length capped on long lyrics and 
   assert.equal(moves.length, 3);
   assert.equal(moves[2].rect.width, 1270);
 });
+
+test('createLegacyLayoutController tolerates transient missing ReBar/taskList, scales margins by DPI, and detects width resize', () => {
+  const TRAY_1 = 70001n;
+  const TRAY_2 = 70002n;
+  const REBAR = 70100n;
+  const TASKLIST = 70200n;
+  const NOTIFY = 70300n;
+
+  let hasRebar = false;
+  let hasTaskList = false;
+  let rebarWidth = 1500;
+  let liveTaskListRect = { left: 300, top: 1540, right: 1800, bottom: 1600 };
+  const moves = [];
+
+  const controller = createLegacyLayoutController({
+    fixedStripCss: 400,
+    dockMarginCss: 8,
+    native: {
+      findTaskbarContainer: () => (hasRebar ? REBAR : null),
+      findTaskList: () => (hasTaskList ? TASKLIST : null),
+      findTrayNotify: () => NOTIFY,
+      isWindow: () => true,
+      getTaskbarMetrics: (hwnd) => {
+        if (hwnd === TRAY_1 || hwnd === TRAY_2) {
+          return {
+            screenLeft: 0,
+            screenTop: 1540,
+            clientWidth: 2560,
+            clientHeight: 60,
+            vertical: false,
+            dpiScale: 1.5,
+          };
+        }
+        if (hwnd === REBAR) {
+          return {
+            screenLeft: 300,
+            screenTop: 1540,
+            clientWidth: rebarWidth,
+            clientHeight: 60,
+            vertical: false,
+            dpiScale: 1.5,
+          };
+        }
+        return null;
+      },
+      getWindowRect: (hwnd) => {
+        if (hwnd === TASKLIST) return { ...liveTaskListRect };
+        if (hwnd === NOTIFY) return { left: 300 + rebarWidth, top: 1540, right: 2560, bottom: 1600 };
+        return null;
+      },
+      moveWindow: (hwnd, rect) => {
+        moves.push({ hwnd, rect });
+        if (hwnd === TASKLIST) {
+          liveTaskListRect = {
+            left: 300 + rect.x,
+            top: 1540 + rect.y,
+            right: 300 + rect.x + rect.width,
+            bottom: 1540 + rect.y + rect.height,
+          };
+        }
+        return true;
+      },
+    },
+  });
+
+  // 1) Transient misses (attempts 1..4) return 'waiting' and keep usable=true
+  for (let i = 0; i < 4; i++) {
+    assert.deepEqual(controller.apply({ trayHwnd: TRAY_1, widthCss: 300 }), {
+      ok: false,
+      reason: 'waiting',
+    });
+    assert.equal(controller.isUsable(), true);
+  }
+
+  // 2) Recovers once Explorer finishes creating ReBar & task list; dockMarginCss=8 scales to 12px at 1.5x DPI
+  hasRebar = true;
+  hasTaskList = true;
+  const applied = controller.apply({ trayHwnd: TRAY_1, widthCss: 300 });
+  assert.equal(applied.ok, true);
+  assert.equal(controller.getReserveMode(), 'stable');
+  // 400 CSS * 1.5 = 600px strip; dockMarginPx = 8 * 1.5 = 12px; gap+margin = 24px
+  assert.equal(applied.bounds.width, 600);
+  assert.equal(applied.bounds.x, 300 + (1500 - 12 - 600));
+  assert.equal(moves.at(-1).rect.width, 1500 - (600 + 24));
+
+  // 3) ReBar horizontal width resize restores baseline before re-squeezing
+  const movesBeforeResize = moves.length;
+  rebarWidth = 1800;
+  const resized = controller.apply({ trayHwnd: TRAY_1, widthCss: 300 });
+  assert.equal(resized.ok, true);
+  assert.equal(moves.length, movesBeforeResize + 2); // restore + fresh squeeze
+  assert.equal(moves[movesBeforeResize].rect.width, 1800);
+  assert.equal(moves[movesBeforeResize + 1].rect.width, 1800 - (600 + 24));
+
+  // 4) 5 consecutive missing structure attempts mark unsupported; new trayHwnd resets usability
+  hasRebar = false;
+  for (let i = 0; i < 4; i++) {
+    assert.deepEqual(controller.apply({ trayHwnd: TRAY_1, widthCss: 300 }), {
+      ok: false,
+      reason: 'waiting',
+    });
+  }
+  assert.deepEqual(controller.apply({ trayHwnd: TRAY_1, widthCss: 300 }), {
+    ok: false,
+    reason: 'unsupported',
+  });
+  assert.equal(controller.isUsable(), false);
+
+  hasRebar = true;
+  const recoveredOnNewTray = controller.apply({ trayHwnd: TRAY_2, widthCss: 300 });
+  assert.equal(controller.isUsable(), true);
+  assert.equal(recoveredOnNewTray.ok, true);
+});

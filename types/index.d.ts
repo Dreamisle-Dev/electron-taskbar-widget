@@ -96,6 +96,12 @@ export interface CreateTaskbarWidgetOptions {
   onStateChange?: ((state: TaskbarWidgetState) => void) | null;
   onEnableFailed?: ((error: Error, ctx: { notifyUser: boolean }) => void) | null;
   electron?: { BrowserWindow: unknown; screen: unknown } | null;
+  native?: Record<string, unknown> | null;
+  probeTaskbar?:
+    | ((options?: { taskbarHwnd?: number | bigint; timeoutMs?: number }) => Promise<ProbeResult | null>)
+    | null;
+  isLegacyWindows?: (() => boolean) | null;
+  platform?: NodeJS.Platform;
 }
 
 export interface TaskbarWidgetHost {
@@ -115,6 +121,7 @@ export interface TaskbarWidgetHost {
 
 export interface LegacyLayoutController {
   isUsable(): boolean;
+  getReserveMode(): 'stable' | 'content';
   apply(params: { trayHwnd: bigint; widthCss: number }):
     | {
         ok: true;
@@ -145,6 +152,7 @@ export declare function createLegacyLayoutController(options?: {
   logger?: ((message: string, details?: Record<string, unknown> | null) => void) | null;
   fixedStripCss?: number;
   dockMarginCss?: number;
+  native?: Record<string, unknown> | null;
 }): LegacyLayoutController;
 
 export declare function isLegacyWindows(): boolean;
@@ -251,9 +259,17 @@ export declare function getWindowParent(hwnd: bigint | number | null): bigint | 
 export declare function getWindowAncestor(hwnd: bigint | number | null): bigint | null;
 export declare function embedWindow(hwnd: bigint | number | null, trayHwnd: bigint | number | null): boolean;
 export declare function getWindowStyleInfo(hwnd: bigint | number | null): WindowStyleInfo | null;
-export declare function setWindowBounds(hwnd: bigint | number | null, bounds: Bounds): boolean;
+export declare function setWindowBounds(
+  hwnd: bigint | number | null,
+  bounds: { x: number; y: number; width?: number | null; height?: number | null }
+): boolean;
 export declare function moveWindow(hwnd: bigint | number | null, bounds: Bounds): boolean;
 export declare function assertTopChild(hwnd: bigint | number | null): boolean;
+export declare function assertTopmost(hwnd: bigint | number | null): boolean;
+export declare function isWindowAbove(
+  hwnd: bigint | number | null,
+  referenceHwnd: bigint | number | null
+): boolean;
 export declare function isWindow(hwnd: bigint | number | null): boolean;
 export declare function getTaskbarWindowsFingerprint(): string | null;
 export declare function isFullscreenRect(rect: Rect | null, bounds: Bounds | null): boolean;
