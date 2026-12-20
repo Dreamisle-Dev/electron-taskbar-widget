@@ -10,30 +10,29 @@
   },
   "exports": {
     ".": {
-      "types": "./types/index.d.ts",
-      "import": "./src/index.js"
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
     },
     "./win32": {
-      "types": "./types/index.d.ts",
-      "import": "./src/win32.js"
+      "types": "./dist/win32.d.ts",
+      "import": "./dist/win32.js"
     },
     "./layout": {
-      "types": "./types/index.d.ts",
-      "import": "./src/layout.js"
+      "types": "./dist/layout.d.ts",
+      "import": "./dist/layout.js"
     },
     "./gap-probe": {
-      "types": "./types/index.d.ts",
-      "import": "./src/gap-probe.js"
+      "types": "./dist/gap-probe.d.ts",
+      "import": "./dist/gap-probe.js"
     },
     "./legacy": {
-      "types": "./types/index.d.ts",
-      "import": "./src/legacy-layout.js"
+      "types": "./dist/legacy-layout.d.ts",
+      "import": "./dist/legacy-layout.js"
     }
   },
-  "types": "./types/index.d.ts",
+  "types": "./dist/index.d.ts",
   "files": [
-    "src",
-    "types",
+    "dist",
     "README.md",
     "README.en.md",
     "LICENSE"
@@ -50,8 +49,14 @@
       "optional": true
     }
   },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^7.0.2"
+  },
   "scripts": {
-    "test": "node --test test/*.test.js"
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test test/*.test.js"
   },
   "keywords": [
     "electron",

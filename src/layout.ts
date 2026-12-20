@@ -4,6 +4,23 @@
  * 零 Electron / 原生绑定 / DOM 依赖，可在任意平台上使用 `node --test` 直接测试。
  */
 
+import type { ProbeButton } from './gap-probe.js';
+import type { Bounds, Rect, TaskbarMetrics } from './win32.js';
+
+export interface GapRange {
+  left: number;
+  right: number;
+}
+
+export interface LegacyLayoutResult {
+  strip: Bounds;
+  taskList: Bounds | null;
+}
+
+interface GapCandidate extends GapRange {
+  width: number;
+}
+
 export const MIN_TEXT_CSS = 160;
 export const WINDOW_PADDING_CSS = 12;
 export const MIN_WINDOW_CSS = 184;
@@ -17,11 +34,14 @@ export const FIXED_STRIP_CSS = 400;
  * 确定组件应优先停靠的任务栏半侧。
  * Windows 11 居中任务栏（`taskbarAl !== 0`）左侧通常留有空档；
  * Windows 11 左对齐任务栏（`taskbarAl === 0`）及 Windows 10 均优先使用右侧空档。
- *
- * @param {{ osBuild: number, taskbarAl?: number | null }} params
- * @returns {'left' | 'right'}
  */
-export function sideFor({ osBuild, taskbarAl }) {
+export function sideFor({
+  osBuild,
+  taskbarAl,
+}: {
+  osBuild: number;
+  taskbarAl?: number | null;
+}): 'left' | 'right' {
   if (osBuild < 22000) return 'right';
   return taskbarAl === 0 ? 'right' : 'left';
 }
@@ -29,17 +49,6 @@ export function sideFor({ osBuild, taskbarAl }) {
 /**
  * 判定任务栏组件窗口当前是否应当可见。
  * UIA 探测空档与托盘左侧兜底位置任一可用即可显示；全屏、禁用、无内容或窗口失效时隐藏。
- *
- * @param {{
- *   enabled: boolean,
- *   hasContent?: boolean,
- *   hasSong?: boolean,
- *   fullscreen: boolean,
- *   hasGap: boolean,
- *   hasFallback: boolean,
- *   windowAlive: boolean
- * }} params
- * @returns {boolean}
  */
 export function shouldShow({
   enabled,
@@ -49,7 +58,15 @@ export function shouldShow({
   hasGap,
   hasFallback,
   windowAlive,
-}) {
+}: {
+  enabled: boolean;
+  hasContent?: boolean;
+  hasSong?: boolean;
+  fullscreen: boolean;
+  hasGap: boolean;
+  hasFallback: boolean;
+  windowAlive: boolean;
+}): boolean {
   const activeContent = hasContent !== undefined ? hasContent : hasSong;
   return Boolean(enabled && activeContent && !fullscreen && (hasGap || hasFallback) && windowAlive);
 }
@@ -58,7 +75,10 @@ export function shouldShow({
  * 判断一次新的探测请求是否可合并到进行中的探测里。
  * 仅当窗口与任务栏句柄对（`${hwnd}:${trayHwnd}`）完全相同时才合并；窗口重建后必须发起新探测。
  */
-export function shouldCoalesceProbe(inFlightKey, requestedKey) {
+export function shouldCoalesceProbe(
+  inFlightKey: string | null | undefined,
+  requestedKey: string | null | undefined
+): boolean {
   if (inFlightKey === null || inFlightKey === undefined) return false;
   if (requestedKey === null || requestedKey === undefined) return false;
   return inFlightKey === requestedKey;
@@ -82,7 +102,17 @@ export function computeLegacyTaskbarLayout({
   gapPx = DOCK_MARGIN_CSS,
   marginPx = DOCK_MARGIN_CSS,
   rightLimitPx = null,
-}) {
+}: {
+  rebarClientOrigin: { x: number; y: number };
+  rebarClientSize: { width: number; height: number };
+  taskbarClientOrigin: { x: number; y: number };
+  taskListRect?: Rect | null;
+  stripWidthPx: number;
+  reserveWidthPx?: number | null;
+  gapPx?: number;
+  marginPx?: number;
+  rightLimitPx?: number | null;
+}): LegacyLayoutResult | null {
   if (!rebarClientOrigin || !rebarClientSize || !taskbarClientOrigin) return null;
 
   const rebarWidth = Math.trunc(rebarClientSize.width);
@@ -103,7 +133,7 @@ export function computeLegacyTaskbarLayout({
   if (right <= 0 || needed > right || width + marginPx > right) return null;
 
   const stripLeft = right - marginPx - width;
-  let taskList = null;
+  let taskList: Bounds | null = null;
 
   if (taskListRect) {
     const taskListWidth = taskListRect.right - taskListRect.left;
@@ -148,7 +178,17 @@ export function computeLegacyVerticalTaskbarLayout({
   gapPx = DOCK_MARGIN_CSS,
   marginPx = DOCK_MARGIN_CSS,
   bottomLimitPx = null,
-}) {
+}: {
+  rebarClientOrigin: { x: number; y: number };
+  rebarClientSize: { width: number; height: number };
+  taskbarClientOrigin: { x: number; y: number };
+  taskListRect?: Rect | null;
+  stripLengthPx: number;
+  reserveLengthPx?: number | null;
+  gapPx?: number;
+  marginPx?: number;
+  bottomLimitPx?: number | null;
+}): LegacyLayoutResult | null {
   if (!rebarClientOrigin || !rebarClientSize || !taskbarClientOrigin) return null;
 
   const rebarWidth = Math.trunc(rebarClientSize.width);
@@ -170,7 +210,7 @@ export function computeLegacyVerticalTaskbarLayout({
   if (needed > bottom || length + marginPx > bottom) return null;
 
   const stripTop = bottom - marginPx - length;
-  let taskList = null;
+  let taskList: Bounds | null = null;
 
   if (taskListRect) {
     const taskListWidth = taskListRect.right - taskListRect.left;
@@ -198,7 +238,12 @@ export function computeLegacyVerticalTaskbarLayout({
   };
 }
 
-function isGapOnSide(gap, side, taskbarWidth, minGapCss) {
+function isGapOnSide(
+  gap: GapCandidate,
+  side: 'left' | 'right',
+  taskbarWidth: number,
+  minGapCss: number
+): boolean {
   const half = taskbarWidth / 2;
   const sideOverlap =
     side === 'left'
@@ -209,7 +254,12 @@ function isGapOnSide(gap, side, taskbarWidth, minGapCss) {
   return side === 'left' ? center <= half : center >= half;
 }
 
-function pickWidest(gaps, side, taskbarWidth, minGapCss) {
+function pickWidest(
+  gaps: readonly GapCandidate[],
+  side: 'left' | 'right',
+  taskbarWidth: number,
+  minGapCss: number
+): GapCandidate | null {
   const candidates = gaps.filter((gap) => isGapOnSide(gap, side, taskbarWidth, minGapCss));
   if (candidates.length === 0) return null;
 
@@ -228,7 +278,15 @@ function pickWidest(gaps, side, taskbarWidth, minGapCss) {
  * 判断缓存的 Windows 11 空档状态是否仍与当前任务栏几何兼容。
  * 仅在 DPI、任务栏物理高度与物理宽度均未变化时可沿用上次空档，避免分辨率/换屏变化后沿用错位坐标。
  */
-export function isGapCompatibleWithMetrics(gapState, metrics) {
+export function isGapCompatibleWithMetrics(
+  gapState: {
+    legacy?: boolean;
+    dpi?: number;
+    height?: number;
+    taskbarWidthPx?: number;
+  } | null,
+  metrics: TaskbarMetrics | null
+): boolean {
   if (!gapState || gapState.legacy || !metrics || metrics.vertical) return false;
   const dpi = metrics.dpiScale || 1;
   return (
@@ -242,7 +300,10 @@ export function isGapCompatibleWithMetrics(gapState, metrics) {
  * 过滤掉纵向不与任务栏相交的离屏/浮层 UIA 按钮，并转换为任务栏相对 CSS 坐标。
  * 避免全屏退出或切屏瞬间残留的离屏/弹窗按钮横向投影到任务栏上挤占左侧空档。
  */
-export function filterButtonsInTaskbarBand(buttons, metrics) {
+export function filterButtonsInTaskbarBand(
+  buttons: readonly ProbeButton[],
+  metrics: TaskbarMetrics | null
+): Array<Pick<ProbeButton, 'x' | 'w' | 'h'>> {
   if (!Array.isArray(buttons) || !metrics) return [];
   const dpi = metrics.dpiScale || 1;
   const hasVerticalBounds =
@@ -251,7 +312,7 @@ export function filterButtonsInTaskbarBand(buttons, metrics) {
     metrics.clientHeight > 0;
   const bandTop = metrics.screenTop;
   const bandBottom = metrics.screenTop + metrics.clientHeight;
-  const result = [];
+  const result: Array<Pick<ProbeButton, 'x' | 'w' | 'h'>> = [];
 
   for (const button of buttons) {
     if (!button || typeof button !== 'object') continue;
@@ -274,16 +335,6 @@ export function filterButtonsInTaskbarBand(buttons, metrics) {
  * 当 `allowOppositeSide` 为 `true`（默认）且首选半侧无满足 `minGapCss` 的空档时，
  * 自动降级尝试另一半侧；设为 `false` 时仅在首选半侧内查找，便于宿主感知跨侧切换并做防抖确认。
  * 所有几何参数须使用同一单位（调用方通常传入 CSS px）。
- *
- * @param {{
- *   taskbarWidth: number,
- *   taskbarHeight: number,
- *   buttons: readonly { x: number, w: number, h: number }[],
- *   side: 'left' | 'right',
- *   minGapCss?: number,
- *   allowOppositeSide?: boolean
- * }} params
- * @returns {{ left: number, right: number } | null}
  */
 export function selectGap({
   taskbarWidth,
@@ -292,8 +343,15 @@ export function selectGap({
   side,
   minGapCss = MIN_GAP_CSS,
   allowOppositeSide = true,
-}) {
-  const intervals = [];
+}: {
+  taskbarWidth: number;
+  taskbarHeight: number;
+  buttons: readonly Pick<ProbeButton, 'x' | 'w' | 'h'>[];
+  side: 'left' | 'right';
+  minGapCss?: number;
+  allowOppositeSide?: boolean;
+}): GapRange | null {
+  const intervals: GapRange[] = [];
   for (const button of buttons ?? []) {
     // 忽略高度不足任务栏一半的装饰性子控件或 1px 占位按钮
     if (button.w <= 1 || button.h < taskbarHeight * 0.5) continue;
@@ -305,7 +363,7 @@ export function selectGap({
   intervals.sort((a, b) => a.left - b.left);
 
   // 合并重叠或间距 <= 2 的相邻按钮区间
-  const merged = [];
+  const merged: GapRange[] = [];
   for (const interval of intervals) {
     const last = merged[merged.length - 1];
     if (last && interval.left <= last.right + 2) {
@@ -315,7 +373,7 @@ export function selectGap({
     }
   }
 
-  const gaps = [];
+  const gaps: GapCandidate[] = [];
   let cursor = 0;
   for (const interval of merged) {
     gaps.push({ left: cursor, right: interval.left, width: interval.left - cursor });
@@ -343,7 +401,13 @@ export function clampWindowWidth({
   minWindowCss = MIN_WINDOW_CSS,
   windowPaddingCss = WINDOW_PADDING_CSS,
   dockMarginCss = DOCK_MARGIN_CSS,
-}) {
+}: {
+  contentWidthCss: number;
+  gapWidthCss: number;
+  minWindowCss?: number;
+  windowPaddingCss?: number;
+  dockMarginCss?: number;
+}): number {
   const maxW = gapWidthCss - 2 * dockMarginCss;
   if (maxW < minWindowCss) return 0;
   return Math.min(

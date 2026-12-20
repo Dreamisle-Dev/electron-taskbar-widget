@@ -4,7 +4,7 @@ import {
   buildProbeScript,
   encodePowerShellCommand,
   parseProbeOutput,
-} from '../src/gap-probe.js';
+} from '../dist/gap-probe.js';
 
 test('buildProbeScript only interpolates validated positive safe integers', () => {
   const script = buildProbeScript(0);

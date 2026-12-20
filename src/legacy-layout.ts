@@ -19,6 +19,7 @@ import {
   isLegacyBuild,
   isWindow,
   moveWindow,
+  type Bounds,
 } from './win32.js';
 import {
   clampWindowWidth,
@@ -26,24 +27,75 @@ import {
   computeLegacyVerticalTaskbarLayout,
   DOCK_MARGIN_CSS,
   FIXED_STRIP_CSS,
+  type LegacyLayoutResult,
 } from './layout.js';
 
-let cachedLegacy = null;
+export type LegacyApplyResult =
+  | {
+      ok: true;
+      bounds: Bounds;
+      stripLengthPx: number;
+      contentLengthPx: number;
+      vertical: boolean;
+      taskListMoved: boolean;
+    }
+  | {
+      ok: false;
+      reason: 'unsupported' | 'waiting' | 'retry' | 'no-space' | 'move-failed';
+    };
+
+export interface LegacyLayoutController {
+  isUsable(): boolean;
+  getReserveMode(): 'stable' | 'content';
+  apply(params: { trayHwnd: bigint; widthCss: number }): LegacyApplyResult;
+  restore(): void;
+  reset(): void;
+}
+
+interface LegacyBaseline extends Bounds {
+  rebarWidth: number;
+  rebarHeight: number;
+}
+
+interface LegacyLayoutState {
+  trayHwnd: bigint | null;
+  rebarHwnd: bigint | null;
+  taskListHwnd: bigint | null;
+  baseline: LegacyBaseline | null;
+  squeezed: boolean;
+  lastRebarWidth: number;
+  lastRebarHeight: number;
+  lastTaskListRect: Bounds | null;
+  // 'stable' 优先按固定长度预留，防止内容变化时图标跳动；任务栏过挤时退回 'content'。
+  reserveMode: 'stable' | 'content';
+}
+
+interface LegacyNativeBindings {
+  findTaskbarContainer: typeof findTaskbarContainer;
+  findTaskList: typeof findTaskList;
+  findTrayNotify: typeof findTrayNotify;
+  getTaskbarMetrics: typeof getTaskbarMetrics;
+  getWindowRect: typeof getWindowRect;
+  isWindow: typeof isWindow;
+  moveWindow: typeof moveWindow;
+}
+
+let cachedLegacy: boolean | null = null;
 const MAX_MISSING_STRUCTURE_ATTEMPTS = 5;
 
 /** 当前系统是否为 Windows 10 及更早的经典任务栏构建（结果按进程缓存）。 */
-export function isLegacyWindows() {
+export function isLegacyWindows(): boolean {
   if (cachedLegacy === null) cachedLegacy = isLegacyBuild();
   return cachedLegacy;
 }
 
-function sameRect(a, b) {
+function sameRect(a: Bounds | null, b: Bounds | null): boolean {
   return !!a && !!b && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
 }
 
-function stableKey(value) {
+function stableKey(value: unknown): string {
   try {
-    return JSON.stringify(value, (_key, item) =>
+    return JSON.stringify(value, (_key, item: unknown) =>
       typeof item === 'bigint' ? item.toString() : item
     );
   } catch {
@@ -51,7 +103,7 @@ function stableKey(value) {
   }
 }
 
-function freshState() {
+function freshState(): LegacyLayoutState {
   return {
     trayHwnd: null,
     rebarHwnd: null,
@@ -68,20 +120,19 @@ function freshState() {
 
 /**
  * 创建独立的 Windows 10 任务列表压缩状态机。
- *
- * @param {{
- *   logger?: (message: string, details?: object | null) => void,
- *   fixedStripCss?: number,
- *   dockMarginCss?: number
- * }} [options]
  */
 export function createLegacyLayoutController({
   logger = null,
   fixedStripCss = FIXED_STRIP_CSS,
   dockMarginCss = DOCK_MARGIN_CSS,
   native = null,
-} = {}) {
-  const win32 = {
+}: {
+  logger?: ((message: string, details?: Record<string, unknown> | null) => void) | null;
+  fixedStripCss?: number;
+  dockMarginCss?: number;
+  native?: Record<string, unknown> | null;
+} = {}): LegacyLayoutController {
+  const win32: LegacyNativeBindings = {
     findTaskbarContainer,
     findTaskList,
     findTrayNotify,
@@ -89,33 +140,33 @@ export function createLegacyLayoutController({
     getWindowRect,
     isWindow,
     moveWindow,
-    ...native,
+    ...(native as Partial<LegacyNativeBindings> | null),
   };
   let usable = true;
   let state = freshState();
   let lastLogKey = '';
   let missingStructureCount = 0;
-  let missingStructureTrayHwnd = null;
+  let missingStructureTrayHwnd: bigint | null = null;
 
-  const log = (message, details = null) => {
+  const log = (message: string, details: Record<string, unknown> | null = null): void => {
     if (typeof logger === 'function') logger(message, details);
   };
 
-  function logOnce(message, details) {
+  function logOnce(message: string, details: Record<string, unknown> | null): void {
     const key = `${message}:${stableKey(details)}`;
     if (key === lastLogKey) return;
     lastLogKey = key;
     log(message, details);
   }
 
-  function clearReservation() {
+  function clearReservation(): void {
     state.squeezed = false;
     state.baseline = null;
     state.lastTaskListRect = null;
   }
 
   /** 将任务列表按压缩前基线与当前 ReBar 尺寸等比恢复；句柄失效时安全清状态。 */
-  function restore() {
+  function restore(): void {
     const { taskListHwnd, rebarHwnd, baseline, squeezed } = state;
     if (!squeezed || !baseline) {
       clearReservation();
@@ -155,7 +206,7 @@ export function createLegacyLayoutController({
   }
 
   /** 恢复任务列表并清空所有缓存句柄与基线（用于停用、换屏或 Explorer 重启后重置）。 */
-  function reset() {
+  function reset(): void {
     restore();
     state = freshState();
     usable = true;
@@ -174,7 +225,13 @@ export function createLegacyLayoutController({
    * - `no-space`：任务栏可用空间不足，应隐藏组件；
    * - `move-failed`：`MoveWindow` 调用失败（调用方可回退 UIA）。
    */
-  function apply({ trayHwnd, widthCss }) {
+  function apply({
+    trayHwnd,
+    widthCss,
+  }: {
+    trayHwnd: bigint;
+    widthCss: number;
+  }): LegacyApplyResult {
     if (!trayHwnd) return { ok: false, reason: 'unsupported' };
     // 任务栏句柄发生变化（例如 Explorer 重启后生成了新 Shell_TrayWnd）时清除旧的缺失计数与禁用标记。
     if (missingStructureTrayHwnd !== null && missingStructureTrayHwnd !== trayHwnd) {
@@ -186,7 +243,10 @@ export function createLegacyLayoutController({
     if (!(Number(widthCss) > 0)) return { ok: false, reason: 'waiting' };
 
     const tray = trayHwnd;
-    const recordMissingStructure = (kind, details) => {
+    const recordMissingStructure = (
+      kind: string,
+      details: Record<string, unknown>
+    ): { ok: false; reason: 'waiting' | 'unsupported' } => {
       if (missingStructureTrayHwnd !== tray) {
         missingStructureTrayHwnd = tray;
         missingStructureCount = 0;
@@ -363,7 +423,7 @@ export function createLegacyLayoutController({
       marginPx: dockMarginPx,
     };
 
-    const makeLayout = (reservePx) =>
+    const makeLayout = (reservePx: number): LegacyLayoutResult | null =>
       vertical
         ? computeLegacyVerticalTaskbarLayout({
             ...baseLayoutInput,
@@ -379,7 +439,7 @@ export function createLegacyLayoutController({
           });
 
     let reservePx = stableReservePx;
-    let layout = null;
+    let layout: LegacyLayoutResult | null = null;
     if (state.reserveMode === 'stable') {
       layout = makeLayout(reservePx);
       if (!layout) {
@@ -444,7 +504,7 @@ export function createLegacyLayoutController({
 
     let taskListMoved = false;
     if (layout.taskList) {
-      const currentTaskListRect = {
+      const currentTaskListRect: Bounds = {
         x: taskListRect.left - rebarMetrics.screenLeft,
         y: taskListRect.top - rebarMetrics.screenTop,
         width: taskListRect.right - taskListRect.left,

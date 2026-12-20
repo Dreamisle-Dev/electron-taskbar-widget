@@ -14,7 +14,7 @@ import {
   shouldCoalesceProbe,
   shouldShow,
   sideFor,
-} from '../src/index.js';
+} from '../dist/index.js';
 
 test('sideFor picks left for centered Win11 and right for left-aligned Win11 or Win10', () => {
   assert.equal(sideFor({ osBuild: 22631, taskbarAl: 1 }), 'left');

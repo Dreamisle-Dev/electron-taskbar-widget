@@ -6,7 +6,7 @@ import {
   getOsBuild,
   isFullscreenRect,
   isLegacyBuild,
-} from '../src/index.js';
+} from '../dist/index.js';
 
 test('isFullscreenRect checks whether a window rect covers the monitor bounds', () => {
   const monitor = { x: 0, y: 0, width: 2560, height: 1440 };

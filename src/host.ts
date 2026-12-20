@@ -12,6 +12,7 @@
 
 import { createRequire } from 'node:module';
 import * as defaultWin32 from './win32.js';
+import type { Bounds, TaskbarMetrics } from './win32.js';
 import {
   clampWindowWidth,
   DOCK_MARGIN_CSS,
@@ -23,12 +24,140 @@ import {
   shouldShow,
   sideFor,
   WINDOW_PADDING_CSS,
+  type GapRange,
 } from './layout.js';
 import {
   createLegacyLayoutController,
   isLegacyWindows as defaultIsLegacyWindows,
 } from './legacy-layout.js';
-import { probeTaskbar as defaultProbeTaskbar } from './gap-probe.js';
+import { probeTaskbar as defaultProbeTaskbar, type ProbeResult } from './gap-probe.js';
+
+export interface TaskbarWidgetState {
+  enabled: boolean;
+  running: boolean;
+  visible: boolean;
+  vertical: boolean;
+  align: 'start' | 'end';
+  lightTaskbar: boolean;
+  legacy: boolean;
+  fullscreen: boolean;
+}
+
+export interface CreateTaskbarWidgetOptions {
+  htmlPath?: string | null;
+  load?: ((win: unknown) => void) | null;
+  preload?: string;
+  webPreferences?: Record<string, unknown>;
+  ignoreMouseEvents?: boolean;
+  fixedLengthCss?: number | null;
+  initialWidthCss?: number;
+  fallbackMarginCss?: number;
+  recreateDelayMs?: number;
+  pollIntervalMs?: number;
+  fullscreenIntervalMs?: number;
+  probeHeartbeatMs?: number;
+  probeDebounceMs?: number;
+  minProbeIntervalMs?: number;
+  metricsRecreateDelayMs?: number;
+  fullscreenExitProbeDelayMs?: number;
+  displayMetricsProbeDelayMs?: number;
+  probeRetryDelaysMs?: readonly number[];
+  sideFlipConfirmDelayMs?: number;
+  initialHasContent?: boolean;
+  getOwnerWindow?: (() => unknown | null) | null;
+  hardenWindow?: ((webContents: unknown, htmlPath: string | null) => void) | null;
+  logger?: ((message: string, details?: Record<string, unknown> | null) => void) | null;
+  onEmbedded?: ((ctx: { win: unknown; state: TaskbarWidgetState }) => void) | null;
+  onStateChange?: ((state: TaskbarWidgetState) => void) | null;
+  onEnableFailed?: ((error: Error, ctx: { notifyUser: boolean }) => void) | null;
+  electron?: { BrowserWindow: unknown; screen: unknown } | null;
+  native?: Record<string, unknown> | null;
+  probeTaskbar?:
+    | ((options?: { taskbarHwnd?: number | bigint; timeoutMs?: number }) => Promise<ProbeResult | null>)
+    | null;
+  isLegacyWindows?: (() => boolean) | null;
+  platform?: NodeJS.Platform;
+}
+
+export interface TaskbarWidgetHost {
+  enable(options?: { notifyUser?: boolean }): boolean;
+  disable(): void;
+  dispose(): void;
+  isEnabled(): boolean;
+  isRunning(): boolean;
+  isVisible(): boolean;
+  getWindow(): unknown | null;
+  getState(): TaskbarWidgetState;
+  setHasContent(value: boolean): void;
+  setContentWidth(px: number): void;
+  send(channel: string, payload?: unknown): void;
+  refresh(): Promise<boolean>;
+}
+
+interface ElectronWebContentsLike {
+  isDestroyed(): boolean;
+  send(channel: string, payload?: unknown): void;
+  on(event: string, listener: (...args: unknown[]) => void): void;
+}
+
+interface ElectronBrowserWindowLike {
+  webContents: ElectronWebContentsLike;
+  isDestroyed(): boolean;
+  setIgnoreMouseEvents(ignore: boolean): void;
+  setAlwaysOnTop(flag: boolean, level?: string): void;
+  loadFile(filePath: string): void;
+  isVisible(): boolean;
+  showInactive(): void;
+  hide(): void;
+  setContentSize(width: number, height: number): void;
+  destroy(): void;
+  on(event: string, listener: (...args: unknown[]) => void): void;
+}
+
+interface ElectronBrowserWindowConstructor {
+  new (options: Record<string, unknown>): ElectronBrowserWindowLike;
+}
+
+interface ElectronDisplayLike {
+  bounds: Bounds;
+  scaleFactor: number;
+}
+
+interface ElectronScreenLike {
+  getPrimaryDisplay(): ElectronDisplayLike;
+  getDisplayMatching(rect: Bounds): ElectronDisplayLike;
+  on(event: string, listener: () => void): void;
+  removeListener(event: string, listener: () => void): void;
+}
+
+interface ElectronApiLike {
+  BrowserWindow: ElectronBrowserWindowConstructor;
+  screen: ElectronScreenLike;
+}
+
+interface OwnerWindowLike {
+  isDestroyed(): boolean;
+  getBounds(): Bounds;
+}
+
+type Win32Bindings = typeof defaultWin32;
+
+interface LegacyGapState {
+  side: 'right';
+  legacy: true;
+  bounds: Bounds;
+}
+
+interface ModernGapState {
+  side: 'left' | 'right';
+  legacy?: false;
+  gap: GapRange;
+  dpi: number;
+  height: number;
+  taskbarWidthPx: number;
+}
+
+type CurrentGapState = LegacyGapState | ModernGapState;
 
 const require = createRequire(import.meta.url);
 
@@ -42,14 +171,16 @@ const DEFAULT_MIN_PROBE_INTERVAL_MS = 5000;
 const DEFAULT_METRICS_RECREATE_DELAY_MS = 1200;
 const DEFAULT_FULLSCREEN_EXIT_PROBE_DELAY_MS = 500;
 const DEFAULT_DISPLAY_METRICS_PROBE_DELAY_MS = 450;
-const DEFAULT_PROBE_RETRY_DELAYS_MS = [350, 700];
+const DEFAULT_PROBE_RETRY_DELAYS_MS: readonly number[] = [350, 700];
 const DEFAULT_SIDE_FLIP_CONFIRM_DELAY_MS = 400;
 const MAX_METRICS_DRIFT_RETRIES = 2;
 
-function resolveElectron(injected) {
-  if (injected) return injected;
+function resolveElectron(
+  injected: { BrowserWindow: unknown; screen: unknown } | null
+): ElectronApiLike | null {
+  if (injected) return injected as ElectronApiLike;
   try {
-    return require('electron');
+    return require('electron') as ElectronApiLike;
   } catch {
     return null;
   }
@@ -57,26 +188,8 @@ function resolveElectron(injected) {
 
 /**
  * 创建一个挂接到 Windows 10/11 任务栏的 Electron 组件宿主实例。
- *
- * @param {object} options
- * @param {string} [options.htmlPath] 渲染页面本地 HTML 路径（与 `load` 二选一）
- * @param {(win: import('electron').BrowserWindow) => void} [options.load] 自定义加载函数
- * @param {string} [options.preload] Preload 脚本绝对路径
- * @param {object} [options.webPreferences] 额外 `webPreferences` 覆盖项
- * @param {boolean} [options.ignoreMouseEvents=true] 是否开启鼠标穿透
- * @param {number | null} [options.fixedLengthCss=400] 固定组件长度（CSS px）；设为 `0` 或 `null` 按内容宽度动态收缩
- * @param {number} [options.initialWidthCss=300] 初始内容宽度估值（CSS px）
- * @param {number} [options.fallbackMarginCss=12] UIA 失败时贴靠托盘左侧的间距（CSS px）
- * @param {boolean} [options.initialHasContent=false] 初始是否有可展示内容
- * @param {() => import('electron').BrowserWindow | null} [options.getOwnerWindow] 可选主窗口获取函数，用于跨屏跟随
- * @param {(webContents: import('electron').WebContents, htmlPath: string | null) => void} [options.hardenWindow] 可选窗口安全加固钩子
- * @param {(message: string, details?: object | null) => void} [options.logger] 可选诊断日志回调
- * @param {(ctx: { win: import('electron').BrowserWindow, state: object }) => void} [options.onEmbedded] 嵌入成功回调
- * @param {(state: object) => void} [options.onStateChange] 主题/方向/对齐状态变化回调
- * @param {(error: Error, ctx: { notifyUser: boolean }) => void} [options.onEnableFailed] 首次启用失败回调
- * @param {{ BrowserWindow: typeof import('electron').BrowserWindow, screen: typeof import('electron').screen }} [options.electron] 可选 Electron 模块注入（便于测试）
  */
-export function createTaskbarWidget(options = {}) {
+export function createTaskbarWidget(options: CreateTaskbarWidgetOptions = {}): TaskbarWidgetHost {
   const {
     htmlPath = null,
     load = null,
@@ -111,6 +224,10 @@ export function createTaskbarWidget(options = {}) {
     platform = process.platform,
   } = options;
 
+  const win32: Win32Bindings = injectedNative
+    ? { ...defaultWin32, ...(injectedNative as Partial<Win32Bindings>) }
+    : defaultWin32;
+
   const {
     assertTopChild,
     assertTopmost,
@@ -137,7 +254,7 @@ export function createTaskbarWidget(options = {}) {
     readSystemUsesLightTheme,
     readTaskbarAlignment,
     setWindowBounds,
-  } = injectedNative ? { ...defaultWin32, ...injectedNative } : defaultWin32;
+  } = win32;
 
   const probeTaskbar =
     typeof injectedProbeTaskbar === 'function' ? injectedProbeTaskbar : defaultProbeTaskbar;
@@ -150,9 +267,11 @@ export function createTaskbarWidget(options = {}) {
     : DEFAULT_PROBE_RETRY_DELAYS_MS;
 
   const fixedStripCss =
-    Number.isFinite(fixedLengthCss) && fixedLengthCss > 0 ? fixedLengthCss : 0;
+    typeof fixedLengthCss === 'number' && Number.isFinite(fixedLengthCss) && fixedLengthCss > 0
+      ? fixedLengthCss
+      : 0;
 
-  const log = (message, details = null) => {
+  const log = (message: string, details: Record<string, unknown> | null = null): void => {
     if (typeof logger === 'function') logger(message, details);
   };
 
@@ -163,46 +282,46 @@ export function createTaskbarWidget(options = {}) {
   });
 
   // 运行时窗口与布局状态
-  let win = null;
-  let hwnd = null;
-  let trayHwnd = null;
+  let win: ElectronBrowserWindowLike | null = null;
+  let hwnd: bigint | null = null;
+  let trayHwnd: bigint | null = null;
   let enabled = false;
   let visible = false;
   let fullscreen = false;
   let hasContent = Boolean(initialHasContent);
   let widthCss = Math.max(1, Number(initialWidthCss) || 300);
-  let currentGap = null;
-  let fallbackMetrics = null;
-  let lastWindowKey = null;
-  let lastContentSizeKey = null;
-  let lightTaskbar = null;
+  let currentGap: CurrentGapState | null = null;
+  let fallbackMetrics: TaskbarMetrics | null = null;
+  let lastWindowKey: string | null = null;
+  let lastContentSizeKey: string | null = null;
+  let lightTaskbar: boolean | null = null;
   let verticalTaskbar = false;
-  let fixedAlign = 'end';
+  let fixedAlign: 'start' | 'end' = 'end';
 
   // 巡检与探测调度状态
-  let pollTimer = null;
-  let fullscreenTimer = null;
-  let heartbeatTimer = null;
-  let probeDebounceTimer = null;
-  let probeRetryTimer = null;
-  let probeInFlight = null;
-  let probeInFlightKey = null;
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let fullscreenTimer: ReturnType<typeof setInterval> | null = null;
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let probeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let probeRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let probeInFlight: Promise<boolean> | null = null;
+  let probeInFlightKey: string | null = null;
   let probeRerunRequested = false;
   let lastProbeAt = 0;
   let emptyProbeCount = 0;
   let oppositeSideProbeCount = 0;
   let noGapProbeCount = 0;
   let metricsDriftRetryCount = 0;
-  let lastLayoutLogKey = null;
-  let lastFingerprint = null;
-  let lastLightTheme = null;
-  let lastAlignment = null;
+  let lastLayoutLogKey: string | null = null;
+  let lastFingerprint: string | null = null;
+  let lastLightTheme: boolean | null = null;
+  let lastAlignment: number | null = null;
 
-  let recreateTimer = null;
-  let metricsRecreateTimer = null;
-  let lastTaskbarMetrics = null;
+  let recreateTimer: ReturnType<typeof setTimeout> | null = null;
+  let metricsRecreateTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastTaskbarMetrics: string | null = null;
 
-  function getElectronApi() {
+  function getElectronApi(): ElectronApiLike {
     const api = resolveElectron(injectedElectron);
     if (!api?.BrowserWindow || !api?.screen) {
       throw new Error('Electron BrowserWindow/screen APIs are unavailable in this runtime');
@@ -210,19 +329,19 @@ export function createTaskbarWidget(options = {}) {
     return api;
   }
 
-  function isWindowAlive(window) {
+  function isWindowAlive(window: ElectronBrowserWindowLike | null): window is ElectronBrowserWindowLike {
     return window !== null && !window.isDestroyed() && !window.webContents.isDestroyed();
   }
 
-  function widgetWindowAlive() {
+  function widgetWindowAlive(): boolean {
     return isWindowAlive(win) && hwnd !== null && isWindow(hwnd);
   }
 
-  function defaultLightTaskbar() {
+  function defaultLightTaskbar(): boolean {
     return readSystemUsesLightTheme() ?? !isLegacyWindows();
   }
 
-  function getState() {
+  function getState(): TaskbarWidgetState {
     return {
       enabled,
       running: platform === 'win32' && enabled && isWindowAlive(win),
@@ -235,8 +354,8 @@ export function createTaskbarWidget(options = {}) {
     };
   }
 
-  function resetProbeTransientState() {
-    clearTimeout(probeRetryTimer);
+  function resetProbeTransientState(): void {
+    if (probeRetryTimer !== null) clearTimeout(probeRetryTimer);
     probeRetryTimer = null;
     emptyProbeCount = 0;
     oppositeSideProbeCount = 0;
@@ -244,7 +363,7 @@ export function createTaskbarWidget(options = {}) {
     metricsDriftRetryCount = 0;
   }
 
-  function sameMetricsGeometry(a, b) {
+  function sameMetricsGeometry(a: TaskbarMetrics | null, b: TaskbarMetrics | null): boolean {
     if (!a || !b) return false;
     return (
       a.screenLeft === b.screenLeft &&
@@ -255,15 +374,19 @@ export function createTaskbarWidget(options = {}) {
     );
   }
 
-  function logLayoutState(key, message, details = null) {
+  function logLayoutState(
+    key: string,
+    message: string,
+    details: Record<string, unknown> | null = null
+  ): void {
     if (key === lastLayoutLogKey) return;
     lastLayoutLogKey = key;
     log(message, details);
   }
 
-  function scheduleRetryProbe(delayMs) {
+  function scheduleRetryProbe(delayMs: number): void {
     if (!enabled || fullscreen || !hwnd || !trayHwnd) return;
-    clearTimeout(probeRetryTimer);
+    if (probeRetryTimer !== null) clearTimeout(probeRetryTimer);
     const wait = Math.max(0, Number(delayMs) || 0);
     probeRetryTimer = setTimeout(() => {
       probeRetryTimer = null;
@@ -272,25 +395,25 @@ export function createTaskbarWidget(options = {}) {
     }, wait);
   }
 
-  function notifyStateChange() {
+  function notifyStateChange(): void {
     if (typeof onStateChange === 'function') onStateChange(getState());
   }
 
-  function setLightTaskbar(value) {
+  function setLightTaskbar(value: boolean): void {
     const next = value !== false;
     if (lightTaskbar === next) return;
     lightTaskbar = next;
     notifyStateChange();
   }
 
-  function setAlign(next) {
-    const value = next === 'start' ? 'start' : 'end';
+  function setAlign(next: 'start' | 'end'): void {
+    const value: 'start' | 'end' = next === 'start' ? 'start' : 'end';
     if (value === fixedAlign) return;
     fixedAlign = value;
     notifyStateChange();
   }
 
-  function send(channel, payload) {
+  function send(channel: string, payload?: unknown): void {
     if (!isWindowAlive(win)) return;
     win.webContents.send(channel, payload);
   }
@@ -301,7 +424,7 @@ export function createTaskbarWidget(options = {}) {
    * 2. 读回实际原生矩形（吸收无框窗口可能存在的不可见边框）；
    * 3. 用 `SetWindowPos` 摆回目标坐标（Win10 顶层 overlay 用屏幕坐标，Win11 子窗口用父客户区坐标）。
    */
-  function applyWindowBounds(base, dpi, force) {
+  function applyWindowBounds(base: Bounds, dpi: number, force: boolean): boolean {
     if (!isWindowAlive(win)) return false;
     const scale = Number.isFinite(dpi) && dpi > 0 ? dpi : 1;
     const contentWidth = Math.max(1, Math.round(base.width / scale));
@@ -330,7 +453,7 @@ export function createTaskbarWidget(options = {}) {
       // setContentSize 失败时退回纯原生尺寸
     }
 
-    const next = {
+    const next: Bounds = {
       x,
       y,
       width: nativeRect ? Math.max(1, nativeRect.right - nativeRect.left) : base.width,
@@ -343,7 +466,7 @@ export function createTaskbarWidget(options = {}) {
     return true;
   }
 
-  function metricsKey(metrics) {
+  function metricsKey(metrics: TaskbarMetrics | null): string | null {
     if (!metrics) return null;
     const vertical = metrics.vertical === true || metrics.clientHeight > metrics.clientWidth;
     // 横排任务栏追踪高度与缩放比，竖排任务栏追踪宽度（厚度）与缩放比；方向切换时也需重建窗口。
@@ -352,7 +475,7 @@ export function createTaskbarWidget(options = {}) {
       : `h:${metrics.clientHeight}@${metrics.dpiScale}`;
   }
 
-  function scheduleMetricsRecreate() {
+  function scheduleMetricsRecreate(): void {
     if (!enabled || !trayHwnd || metricsRecreateTimer) return;
     metricsRecreateTimer = setTimeout(() => {
       metricsRecreateTimer = null;
@@ -375,7 +498,7 @@ export function createTaskbarWidget(options = {}) {
     }, metricsRecreateDelayMs);
   }
 
-  function primaryDisplayBounds() {
+  function primaryDisplayBounds(): Bounds {
     const { screen } = getElectronApi();
     const display = screen.getPrimaryDisplay();
     // 宽高使用 floor，避免非整数缩放（如 150%）下 DIP 取整回乘多出 1px 导致全屏漏判。
@@ -387,14 +510,14 @@ export function createTaskbarWidget(options = {}) {
     };
   }
 
-  function ownerWindowHwnd() {
+  function ownerWindowHwnd(): bigint | null {
     if (typeof getOwnerWindow !== 'function') return null;
-    const owner = getOwnerWindow();
+    const owner = getOwnerWindow() as OwnerWindowLike | null;
     if (!owner || owner.isDestroyed()) return null;
     return getNativeHwnd(owner);
   }
 
-  function resolveTargetTaskbar() {
+  function resolveTargetTaskbar(): bigint | null {
     const ownerHwnd = ownerWindowHwnd();
     if (ownerHwnd) {
       const monitor = getWindowMonitor(ownerHwnd);
@@ -407,7 +530,7 @@ export function createTaskbarWidget(options = {}) {
     return findTaskbar();
   }
 
-  function targetMonitorBounds() {
+  function targetMonitorBounds(): Bounds {
     const rect = trayHwnd ? getMonitorRect(trayHwnd) : null;
     if (rect) {
       return {
@@ -420,7 +543,7 @@ export function createTaskbarWidget(options = {}) {
     return primaryDisplayBounds();
   }
 
-  function targetTaskbarChanged() {
+  function targetTaskbarChanged(): boolean {
     if (!enabled || !trayHwnd) return false;
     const next = resolveTargetTaskbar();
     if (!next || next === trayHwnd) return false;
@@ -435,7 +558,7 @@ export function createTaskbarWidget(options = {}) {
     return true;
   }
 
-  function refreshFullscreen() {
+  function refreshFullscreen(): void {
     if (!enabled) return;
 
     let next = false;
@@ -452,7 +575,7 @@ export function createTaskbarWidget(options = {}) {
 
     if (fullscreen) {
       if (!isLegacyWindows() || !legacyLayout.isUsable()) {
-        clearTimeout(probeDebounceTimer);
+        if (probeDebounceTimer !== null) clearTimeout(probeDebounceTimer);
         probeDebounceTimer = null;
         resetProbeTransientState();
       }
@@ -478,7 +601,7 @@ export function createTaskbarWidget(options = {}) {
     }
   }
 
-  function computeWantVisible() {
+  function computeWantVisible(): boolean {
     return shouldShow({
       enabled,
       hasContent,
@@ -489,7 +612,7 @@ export function createTaskbarWidget(options = {}) {
     });
   }
 
-  function ensureLegacyTopmost(forceRaise = false) {
+  function ensureLegacyTopmost(forceRaise = false): void {
     if (!isLegacyWindows() || !isWindowAlive(win) || !hwnd) return;
     const needsTopmostFlag = getWindowStyleInfo(hwnd)?.topmost !== true;
     if (needsTopmostFlag) {
@@ -511,12 +634,12 @@ export function createTaskbarWidget(options = {}) {
     }
   }
 
-  function effectiveDesiredWidthCss() {
+  function effectiveDesiredWidthCss(): number {
     if (fixedStripCss > 0) return Math.max(1, fixedStripCss - 2 * WINDOW_PADDING_CSS);
     return widthCss;
   }
 
-  function applyFallbackPosition(metrics, force) {
+  function applyFallbackPosition(metrics: TaskbarMetrics, force: boolean): boolean {
     const dpi = metrics.dpiScale || 1;
     const taskbarWidthCss = metrics.clientWidth / dpi;
     const desiredWidthCss = clampWindowWidth({
@@ -534,7 +657,7 @@ export function createTaskbarWidget(options = {}) {
     return applyWindowBounds({ x, y: 0, width: widthPx, height: metrics.clientHeight }, dpi, force);
   }
 
-  function applyPosition(force = false) {
+  function applyPosition(force = false): boolean {
     if (!hwnd || !trayHwnd) return false;
 
     if (currentGap?.legacy) {
@@ -573,7 +696,7 @@ export function createTaskbarWidget(options = {}) {
     );
   }
 
-  function updateVisibility(forceRaiseLegacy = false) {
+  function updateVisibility(forceRaiseLegacy = false): void {
     if (!isWindowAlive(win)) {
       visible = false;
       return;
@@ -618,7 +741,7 @@ export function createTaskbarWidget(options = {}) {
     }
   }
 
-  function applyLegacyGap() {
+  function applyLegacyGap(): boolean | null {
     if (!enabled || !hwnd || !trayHwnd) return null;
 
     if (!hasContent) {
@@ -663,7 +786,7 @@ export function createTaskbarWidget(options = {}) {
     return null;
   }
 
-  async function resolveGap() {
+  async function resolveGap(): Promise<boolean> {
     const expectedHwnd = hwnd;
     const expectedTray = trayHwnd;
 
@@ -678,7 +801,7 @@ export function createTaskbarWidget(options = {}) {
     }
 
     // 全屏覆盖任务栏期间不做 UIA 探测，避免采集到异常或空按钮树污染已有空档。
-    if (fullscreen) {
+    if (fullscreen || !trayHwnd) {
       return false;
     }
 
@@ -732,7 +855,11 @@ export function createTaskbarWidget(options = {}) {
     }
     metricsDriftRetryCount = 0;
 
-    const hasCompatibleGap = isGapCompatibleWithMetrics(currentGap, metrics);
+    const compatibleGap: ModernGapState | null =
+      currentGap && !currentGap.legacy && isGapCompatibleWithMetrics(currentGap, metrics)
+        ? currentGap
+        : null;
+    const hasCompatibleGap = compatibleGap !== null;
     const buttonsCss =
       probe && probe.buttons.length > 0 ? filterButtonsInTaskbarBand(probe.buttons, metrics) : [];
 
@@ -744,14 +871,14 @@ export function createTaskbarWidget(options = {}) {
       oppositeSideProbeCount = 0;
       noGapProbeCount = 0;
 
-      if (hasCompatibleGap) {
+      if (compatibleGap) {
         if (emptyProbeCount <= retryDelaysMs.length) {
           scheduleRetryProbe(retryDelaysMs[emptyProbeCount - 1]);
         }
         logLayoutState('probe-empty-keep-gap', 'taskbar UIA probe empty; keeping the last good gap', {
           attempt: emptyProbeCount,
-          side: currentGap.side,
-          gap: currentGap.gap,
+          side: compatibleGap.side,
+          gap: compatibleGap.gap,
         });
         return false;
       }
@@ -784,7 +911,7 @@ export function createTaskbarWidget(options = {}) {
     const taskbarHeightCss = metrics.clientHeight / dpi;
 
     const preferredSide = sideFor({ osBuild: probe.osBuild, taskbarAl: probe.taskbarAl });
-    const otherSide = preferredSide === 'left' ? 'right' : 'left';
+    const otherSide: 'left' | 'right' = preferredSide === 'left' ? 'right' : 'left';
     const gapInput = {
       taskbarWidth: taskbarWidthCss,
       taskbarHeight: taskbarHeightCss,
@@ -825,7 +952,7 @@ export function createTaskbarWidget(options = {}) {
     if (oppositeGap) {
       noGapProbeCount = 0;
       // 尚未稳定停靠在另一侧时需二次探测确认，防止切屏/退出全屏动画中途瞬态切到右侧。
-      const alreadyOnOtherSide = hasCompatibleGap && currentGap.side === otherSide;
+      const alreadyOnOtherSide = compatibleGap !== null && compatibleGap.side === otherSide;
       if (!alreadyOnOtherSide) {
         oppositeSideProbeCount += 1;
         if (oppositeSideProbeCount < 2) {
@@ -883,14 +1010,14 @@ export function createTaskbarWidget(options = {}) {
     return false;
   }
 
-  function probeAndApply() {
+  function probeAndApply(): Promise<boolean> {
     if (!enabled || !hwnd || !trayHwnd) return Promise.resolve(false);
     const legacyActive = isLegacyWindows() && legacyLayout.isUsable();
     if (fullscreen && !legacyActive) return Promise.resolve(false);
 
-    clearTimeout(probeRetryTimer);
+    if (probeRetryTimer !== null) clearTimeout(probeRetryTimer);
     probeRetryTimer = null;
-    clearTimeout(probeDebounceTimer);
+    if (probeDebounceTimer !== null) clearTimeout(probeDebounceTimer);
     probeDebounceTimer = null;
 
     const requestedKey = `${hwnd}:${trayHwnd}`;
@@ -903,7 +1030,8 @@ export function createTaskbarWidget(options = {}) {
     probeRerunRequested = false;
     lastProbeAt = Date.now();
 
-    const promise = (async () => {
+    let promise: Promise<boolean> | null = null;
+    promise = (async () => {
       try {
         return await resolveGap();
       } catch (error) {
@@ -928,9 +1056,9 @@ export function createTaskbarWidget(options = {}) {
     return promise;
   }
 
-  function scheduleProbe() {
+  function scheduleProbe(): void {
     if (!enabled || fullscreen) return;
-    clearTimeout(probeDebounceTimer);
+    if (probeDebounceTimer !== null) clearTimeout(probeDebounceTimer);
     const sinceLastProbe = Date.now() - lastProbeAt;
     const delay = Math.max(probeDebounceMs, minProbeIntervalMs - sinceLastProbe);
     probeDebounceTimer = setTimeout(() => {
@@ -940,7 +1068,7 @@ export function createTaskbarWidget(options = {}) {
     }, delay);
   }
 
-  function pollTaskbarState() {
+  function pollTaskbarState(): void {
     if (!enabled) return;
     try {
       if ((trayHwnd && !isWindow(trayHwnd)) || (hwnd && !isWindow(hwnd))) {
@@ -987,7 +1115,7 @@ export function createTaskbarWidget(options = {}) {
     }
   }
 
-  function onDisplayMetrics() {
+  function onDisplayMetrics(): void {
     lastWindowKey = null;
     lastContentSizeKey = null;
     if (targetTaskbarChanged()) return;
@@ -1009,7 +1137,7 @@ export function createTaskbarWidget(options = {}) {
     scheduleRetryProbe(displayMetricsProbeDelayMs);
   }
 
-  function startMonitors() {
+  function startMonitors(): void {
     stopMonitors();
     const { screen } = getElectronApi();
     lastFingerprint = getTaskbarWindowsFingerprint();
@@ -1027,17 +1155,17 @@ export function createTaskbarWidget(options = {}) {
     screen.on('display-removed', onDisplayMetrics);
   }
 
-  function stopMonitors() {
-    clearInterval(pollTimer);
+  function stopMonitors(): void {
+    if (pollTimer !== null) clearInterval(pollTimer);
     pollTimer = null;
-    clearInterval(fullscreenTimer);
+    if (fullscreenTimer !== null) clearInterval(fullscreenTimer);
     fullscreenTimer = null;
-    clearInterval(heartbeatTimer);
+    if (heartbeatTimer !== null) clearInterval(heartbeatTimer);
     heartbeatTimer = null;
-    clearTimeout(probeDebounceTimer);
+    if (probeDebounceTimer !== null) clearTimeout(probeDebounceTimer);
     probeDebounceTimer = null;
     resetProbeTransientState();
-    clearTimeout(metricsRecreateTimer);
+    if (metricsRecreateTimer !== null) clearTimeout(metricsRecreateTimer);
     metricsRecreateTimer = null;
     lastTaskbarMetrics = null;
     lastLayoutLogKey = null;
@@ -1051,16 +1179,16 @@ export function createTaskbarWidget(options = {}) {
     }
   }
 
-  function scheduleRecreate() {
+  function scheduleRecreate(): void {
     if (!enabled) return;
-    clearTimeout(recreateTimer);
+    if (recreateTimer !== null) clearTimeout(recreateTimer);
     recreateTimer = setTimeout(() => {
       recreateTimer = null;
       if (enabled) recreateWindow();
     }, recreateDelayMs);
   }
 
-  function destroyWindow() {
+  function destroyWindow(): void {
     const current = win;
     win = null;
     hwnd = null;
@@ -1076,9 +1204,9 @@ export function createTaskbarWidget(options = {}) {
     if (current && !current.isDestroyed()) current.destroy();
   }
 
-  function recreateWindow() {
+  function recreateWindow(): void {
     if (!enabled) return;
-    clearTimeout(recreateTimer);
+    if (recreateTimer !== null) clearTimeout(recreateTimer);
     recreateTimer = null;
     try {
       // Explorer 重启后旧任务列表句柄已失效需重置；仅渲染进程崩溃时保留压缩状态减少图标抖动。
@@ -1094,14 +1222,14 @@ export function createTaskbarWidget(options = {}) {
     }
   }
 
-  function failEnablement(error, notifyUser) {
+  function failEnablement(error: unknown, notifyUser: boolean): void {
     log('failed to enable taskbar widget', {
       message: error instanceof Error ? error.message : String(error),
       nativeError: getNativeInitError(),
     });
     enabled = false;
     stopMonitors();
-    clearTimeout(recreateTimer);
+    if (recreateTimer !== null) clearTimeout(recreateTimer);
     recreateTimer = null;
     destroyWindow();
     legacyLayout.reset();
@@ -1110,7 +1238,10 @@ export function createTaskbarWidget(options = {}) {
     }
   }
 
-  function handleEmbedFailure(context, message) {
+  function handleEmbedFailure(
+    context: { pending: boolean; notifyUser: boolean },
+    message: string
+  ): void {
     if (context.pending) {
       failEnablement(new Error(message), context.notifyUser);
       return;
@@ -1119,7 +1250,7 @@ export function createTaskbarWidget(options = {}) {
     scheduleRecreate();
   }
 
-  function createWindow(context = {}) {
+  function createWindow(context: { pending?: boolean; notifyUser?: boolean } = {}): void {
     if (isWindowAlive(win)) return;
     const { BrowserWindow, screen } = getElectronApi();
 
@@ -1128,12 +1259,13 @@ export function createTaskbarWidget(options = {}) {
       notifyUser: context.notifyUser === true,
     };
 
-    clearTimeout(recreateTimer);
+    if (recreateTimer !== null) clearTimeout(recreateTimer);
     recreateTimer = null;
-    clearTimeout(metricsRecreateTimer);
+    if (metricsRecreateTimer !== null) clearTimeout(metricsRecreateTimer);
     metricsRecreateTimer = null;
 
-    const owner = typeof getOwnerWindow === 'function' ? getOwnerWindow() : null;
+    const owner =
+      typeof getOwnerWindow === 'function' ? (getOwnerWindow() as OwnerWindowLike | null) : null;
     const primaryTaskbar = findTaskbar();
     const targetTaskbar = resolveTargetTaskbar();
     const onPrimaryTaskbar = !targetTaskbar || !primaryTaskbar || targetTaskbar === primaryTaskbar;
@@ -1288,7 +1420,13 @@ export function createTaskbarWidget(options = {}) {
 
     next.webContents.on(
       'did-fail-load',
-      (_event, errorCode, errorDescription, _validatedURL, isMainFrame) => {
+      (
+        _event: unknown,
+        errorCode: unknown,
+        errorDescription: unknown,
+        _validatedURL: unknown,
+        isMainFrame: unknown
+      ) => {
         if (win !== next) return;
         if (isMainFrame === false) return;
         // ERR_ABORTED (-3) 可在主动重载或销毁窗口时触发，避免误报失败
@@ -1326,7 +1464,7 @@ export function createTaskbarWidget(options = {}) {
   }
 
   /** 启动任务栏嵌入并开始监听系统状态。非 Windows 或任务栏不可用时返回 `false`。 */
-  function enable({ notifyUser = false } = {}) {
+  function enable({ notifyUser = false }: { notifyUser?: boolean } = {}): boolean {
     if (platform !== 'win32') return false;
     if (enabled && isWindowAlive(win)) return true;
 
@@ -1371,10 +1509,10 @@ export function createTaskbarWidget(options = {}) {
   }
 
   /** 停用组件、销毁窗口并恢复 Windows 10 任务列表宽度。 */
-  function disable() {
+  function disable(): void {
     enabled = false;
     stopMonitors();
-    clearTimeout(recreateTimer);
+    if (recreateTimer !== null) clearTimeout(recreateTimer);
     recreateTimer = null;
     destroyWindow();
     legacyLayout.reset();
@@ -1382,17 +1520,17 @@ export function createTaskbarWidget(options = {}) {
   }
 
   /** 退出清理（静默释放定时器、窗口与 Win10 任务列表压缩状态）。 */
-  function dispose() {
+  function dispose(): void {
     enabled = false;
     stopMonitors();
-    clearTimeout(recreateTimer);
+    if (recreateTimer !== null) clearTimeout(recreateTimer);
     recreateTimer = null;
     destroyWindow();
     legacyLayout.reset();
   }
 
   /** 更新是否有内容可显示：置为 `false` 时隐藏并在 Windows 10 上恢复任务列表。 */
-  function setHasContent(value) {
+  function setHasContent(value: boolean): void {
     const next = Boolean(value);
     const changed = hasContent !== next;
     hasContent = next;
@@ -1401,7 +1539,7 @@ export function createTaskbarWidget(options = {}) {
   }
 
   /** 由渲染进程回报内容测量宽度（CSS px）。 */
-  function setContentWidth(px) {
+  function setContentWidth(px: number): void {
     const width = Number(px);
     if (!Number.isFinite(width) || width <= 0) return;
     const nextWidth = Math.max(1, Math.round(width));
@@ -1424,7 +1562,7 @@ export function createTaskbarWidget(options = {}) {
   }
 
   /** 主动同步可见性并触发一次空档重测（例如渲染进程完成挂载上报 ready 时）。 */
-  function refresh() {
+  function refresh(): Promise<boolean> {
     updateVisibility();
     return probeAndApply();
   }

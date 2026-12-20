@@ -5,13 +5,25 @@
  * Windows 10 任务列表压缩控制器和 Win32 FFI 工具函数。
  */
 
-export { createTaskbarWidget } from './host.js';
-export { createLegacyLayoutController, isLegacyWindows } from './legacy-layout.js';
+export {
+  createTaskbarWidget,
+  type CreateTaskbarWidgetOptions,
+  type TaskbarWidgetHost,
+  type TaskbarWidgetState,
+} from './host.js';
+export {
+  createLegacyLayoutController,
+  isLegacyWindows,
+  type LegacyApplyResult,
+  type LegacyLayoutController,
+} from './legacy-layout.js';
 export {
   buildProbeScript,
   encodePowerShellCommand,
   parseProbeOutput,
   probeTaskbar,
+  type ProbeButton,
+  type ProbeResult,
 } from './gap-probe.js';
 export {
   MIN_TEXT_CSS,
@@ -29,5 +41,7 @@ export {
   filterButtonsInTaskbarBand,
   selectGap,
   clampWindowWidth,
+  type GapRange,
+  type LegacyLayoutResult,
 } from './layout.js';
 export * from './win32.js';
